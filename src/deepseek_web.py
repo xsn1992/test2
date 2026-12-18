@@ -360,12 +360,12 @@ class DeepSeekWeb:
         return text
 
     def _handle_captcha(self, page) -> None:
-        """发现验证码就用视觉模型自动点选，失败则抛 DeepSeekWebError。"""
-        from src.captcha import CaptchaError, find_captcha, solve
+        """发现 hCaptcha 就用视觉模型识别并点击，失败则抛 DeepSeekWebError。"""
+        from src.captcha import CaptchaError, has_hcaptcha, solve
 
-        if find_captcha(page) is None:
+        if not has_hcaptcha(page):
             return
-        log.info("检测到验证码，尝试自动识别…")
+        log.info("检测到 hCaptcha 图形验证码，尝试自动识别…")
         cfg = {**self.captcha_cfg}
         cfg.setdefault("api_key", os.environ.get("LLM_API_KEY", ""))
         cfg.setdefault("base_url", os.environ.get("LLM_BASE_URL", "https://developer.amd.com.cn/radeon/api/v1"))
@@ -427,33 +427,39 @@ class DeepSeekWeb:
 
         page.on("response", _on_resp)
 
-        # 1) 点「发送验证码」（真人式）；按钮不存在说明可能已自动发送
+        # 1) 点「发送验证码」（真人式）
         send = self._first_button(page, ["发送验证码", "获取验证码", "重新发送"], timeout=4000)
         if send is not None:
             log.info("点击「发送验证码」")
             self._human_click(page, send)
-            page.wait_for_timeout(random.randint(1200, 2200))
+            page.wait_for_timeout(1500)
 
-            # 关键：点发送后 DeepSeek 常弹出极验图形验证码，必须先过它，邮件才会真正发出。
-            page.wait_for_timeout(800)
+            # === 关键顺序：先过 hCaptcha，DeepSeek 才会真正发邮件 ===
+            from src.captcha import has_hcaptcha, solve_hcaptcha, CaptchaError
 
-            # 诊断：记录此刻页面文本 / iframe / 网络响应，判断为何「发送失败」
-            try:
-                body_now = page.locator("body").inner_text(timeout=2000)
-                log.info("点发送后页面文本：%s", body_now[:600].replace("\n", " | "))
-            except Exception as exc:  # noqa: BLE001
-                log.warning("读取页面文本失败：%s", exc)
-            try:
-                frames = [f.url for f in page.frames if f != page.main_frame]
-                log.info("点发送后 iframe 数量=%d，urls=%s", len(frames), frames[:5])
-            except Exception:  # noqa: BLE001
-                pass
-            log.info("点发送后验证码相关接口：%s", send_events[-8:] if send_events else "（无）")
-
-            # 尝试过图形验证码（无论 detect 是否命中，让 solve 内部判断）
-            self._handle_captcha(page)
-            page.wait_for_timeout(500)
-            log.info("过验证码后接口：%s", send_events[-8:] if send_events else "（无）")
+            # hCaptcha 异步弹出，最多等 8 秒
+            for _ in range(8):
+                if has_hcaptcha(page):
+                    break
+                page.wait_for_timeout(1000)
+            if has_hcaptcha(page):
+                log.info("发送验证码弹出 hCaptcha，开始识别…")
+                cfg = dict(self.captcha_cfg)
+                cfg.setdefault("api_key", os.environ.get("LLM_API_KEY", ""))
+                cfg.setdefault("base_url", os.environ.get("LLM_BASE_URL", "https://developer.amd.com.cn/radeon/api/v1"))
+                cfg.setdefault("screenshot_dir", str(self.screenshot_dir))
+                try:
+                    solve_hcaptcha(page, cfg, screenshot_dir=str(self.screenshot_dir))
+                    log.info("hCaptcha 已通过，等待邮件发出")
+                    page.wait_for_timeout(2500)
+                except CaptchaError as exc:
+                    shot = self._shot(page, "hcaptcha_failed")
+                    raise DeepSeekWebError(f"hCaptcha 未通过，邮件无法发出：{exc}（截图：{shot}）") from exc
+            else:
+                log.warning("点发送后未检测到 hCaptcha，检查是否为其他拦截")
+            log.info("发送阶段接口：%s", send_events[-6:] if send_events else "（无）")
+            # 重置起始时间：hCaptcha 通过后邮件才发出
+            started = time.time()
 
         # 2) 轮询 Temporam 邮箱读取验证码
         timeout = int(self.email_verify_cfg.get("timeout", 120))
