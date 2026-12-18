@@ -81,6 +81,11 @@ DEFAULT_SELECTORS = {
     "login_password": ["input[type='password']"],
     "login_submit": ["button[type='submit']", "text=登录", "text=登 录", "button:has-text('登录')"],
     "cookie_accept": ["text=接受全部", "text=Accept all", "button:has-text('接受全部')", "text=仅接受必要 Cookies"],
+    # 邮箱验证码弹窗（DeepSeek 在机房 IP 下触发的「验证账号」）
+    "verify_dialog": ["text=验证账号", "text=验证邮箱", "text=请输入验证码", "text=发送验证码"],
+    "verify_code_input": ["input[placeholder*='验证码']", "input[placeholder*='代码']", "input[type='text']"],
+    "send_code": ["button:has-text('发送验证码')", "text=发送验证码", "text=获取验证码"],
+    "verify_submit": ["button:has-text('验证并登录')", "text=验证并登录", "text=验证"],
 }
 
 
@@ -109,6 +114,10 @@ class DeepSeekWeb:
         self.password = cfg.get("password") or os.environ.get("DEEPSEEK_PASSWORD", "")
         self.screenshot_dir = Path(cfg.get("screenshot_dir", "output"))
         self.captcha_cfg = cfg.get("captcha") or {}
+        # 邮箱验证码自动读取（DeepSeek 机房 IP 触发「验证账号」时用）
+        self.email_verify_cfg = cfg.get("email_verification") or {}
+        self.temp_mail_key = os.environ.get("TEMPORAM_API_KEY", "") or self.email_verify_cfg.get("api_key", "")
+        self.temp_mail_addr = os.environ.get("TEMPORAM_EMAIL", "") or self.email_verify_cfg.get("email", "")
         sel = cfg.get("selectors") or {}
         self.sel = {**DEFAULT_SELECTORS, **sel}
 
@@ -216,12 +225,16 @@ class DeepSeekWeb:
             # 验证码：先尝试自动识别（视觉模型点选）
             self._handle_captcha(page)
 
+            # 邮箱验证码弹窗（机房 IP 触发）：自动读取并填入
+            self._handle_email_verification(page)
+
             # 登录态检查；失效时尝试账号密码自动登录
             if "sign_in" in page.url or self._first(page, self.sel["login"], timeout=3000):
                 if self.email and self.password:
                     log.info("检测到未登录，用账号密码自动登录：%s", self.email)
                     self._login_with_password(page)
                     self._handle_captcha(page)
+                    self._handle_email_verification(page)
                     ctx.storage_state(path=self.state_file)
                 else:
                     shot = self._shot(page, "deepseek_login_required")
@@ -364,6 +377,87 @@ class DeepSeekWeb:
             shot = self._shot(page, "deepseek_captcha_failed")
             raise DeepSeekWebError(f"验证码自动识别失败：{exc}（截图：{shot}）") from exc
 
+    def _has_email_verify_dialog(self, page) -> bool:
+        """检测是否出现 DeepSeek 的「验证账号 / 请输入验证码」邮箱验证弹窗。"""
+        try:
+            body = page.locator("body").inner_text(timeout=3000)
+        except Exception:  # noqa: BLE001
+            return False
+        hits = sum(
+            1 for kw in ("验证账号", "验证邮箱", "发送验证码", "请输入验证码", "验证并登录")
+            if kw in body
+        )
+        if "发送验证码" in body and ("验证码" in body or "验证" in body):
+            return True
+        return hits >= 2
+
+    def _handle_email_verification(self, page) -> bool:
+        """处理「验证账号」邮箱验证码弹窗：点发送 → Temporam API 读码 → 填入 → 验证并登录。
+
+        返回 True 表示确实遇到并处理了该弹窗；没遇到返回 False；处理失败抛 DeepSeekWebError。
+        """
+        if self.email_verify_cfg.get("enabled", True) is False:
+            return False
+        if not self._has_email_verify_dialog(page):
+            return False
+        if not self.temp_mail_key or not self.temp_mail_addr:
+            shot = self._shot(page, "deepseek_email_verify_no_config")
+            raise DeepSeekWebError(
+                "DeepSeek 触发邮箱验证码，但未配置 TEMPORAM_API_KEY / TEMPORAM_EMAIL，无法自动读取"
+                f"（截图：{shot}）"
+            )
+
+        from src.temp_mail import TempMailError, wait_for_code
+
+        log.info("检测到「验证账号」邮箱验证码弹窗，开始自动处理：%s", self.temp_mail_addr)
+        started = time.time()
+
+        # 1) 点「发送验证码」（真人式）；按钮不存在说明可能已自动发送
+        send = self._first_button(page, ["发送验证码", "获取验证码", "重新发送"], timeout=4000)
+        if send is not None:
+            log.info("点击「发送验证码」")
+            self._human_click(page, send)
+            page.wait_for_timeout(random.randint(1200, 2200))
+
+        # 2) 轮询 Temporam 邮箱读取验证码
+        timeout = int(self.email_verify_cfg.get("timeout", 120))
+        poll = float(self.email_verify_cfg.get("poll", 3))
+        hint = self.email_verify_cfg.get("sender_hint", "deepseek")
+        try:
+            code = wait_for_code(
+                self.temp_mail_addr, self.temp_mail_key,
+                timeout=timeout, poll=poll,
+                sender_hint=hint, after_ts=started,
+            )
+        except TempMailError as exc:
+            shot = self._shot(page, "deepseek_email_verify_timeout")
+            raise DeepSeekWebError(f"读取邮箱验证码失败：{exc}（截图：{shot}）") from exc
+
+        # 3) 真人式逐字填入验证码
+        code_box = self._first(page, self.sel["verify_code_input"], timeout=6000)
+        if code_box is None:
+            shot = self._shot(page, "deepseek_verify_code_box_missing")
+            raise DeepSeekWebError(f"未找到验证码输入框（截图：{shot}）")
+        self._human_click(page, code_box)
+        self._human_type(code_box, code)
+        page.wait_for_timeout(random.randint(400, 900))
+
+        # 4) 点「验证并登录」
+        submit = self._first_button(page, ["验证并登录", "验证", "确认"], timeout=4000)
+        if submit is None:
+            submit = self._first(page, self.sel["verify_submit"], timeout=3000)
+        if submit is not None:
+            self._human_click(page, submit)
+        else:
+            try:
+                code_box.press("Enter")
+            except Exception:  # noqa: BLE001
+                pass
+        page.wait_for_timeout(random.randint(3500, 5500))
+
+        log.info("邮箱验证码已提交：%s", code[:2] + "****")
+        return True
+
     def _accept_cookies(self, page) -> None:
         """Cookie 弹窗会挡住登录按钮，先处理掉。"""
         for _ in range(2):
@@ -439,6 +533,9 @@ class DeepSeekWeb:
 
         # 登录过程可能弹验证码（多种文案都检查）
         self._handle_captcha(page)
+
+        # 机房 IP 会触发「验证账号」邮箱验证码：点发送 → 读邮箱 → 填入 → 验证并登录
+        self._handle_email_verification(page)
 
         # 多种成功信号：输入框出现 或 登录按钮消失 且 URL 不再是 sign_in
         box = self._first(page, self.sel["input"], timeout=15000)
@@ -574,6 +671,7 @@ def login_auto() -> None:
         page.wait_for_timeout(2000)
         cfg._handle_captcha(page)
         cfg._login_with_password(page)
+        cfg._handle_email_verification(page)
         cfg.ensure_toggles(page, want_search=True)
         ctx.storage_state(path=cfg.state_file)
         browser.close()

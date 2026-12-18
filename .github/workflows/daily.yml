@@ -88,6 +88,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEEPSEEK_EMAIL: ${{ secrets.DEEPSEEK_EMAIL }}
           DEEPSEEK_PASSWORD: ${{ secrets.DEEPSEEK_PASSWORD }}
+          TEMPORAM_API_KEY: ${{ secrets.TEMPORAM_API_KEY }}
+          TEMPORAM_EMAIL: ${{ secrets.TEMPORAM_EMAIL }}
           INPUT_SLOT: ${{ github.event.inputs.slot }}
           INPUT_MODE: ${{ github.event.inputs.mode }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}

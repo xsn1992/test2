@@ -44,6 +44,14 @@ deepseek_web:
     retries: 3
     timeout: 90
     max_attempts: 5
+  # 邮箱验证码自动读取：DeepSeek 在 GitHub Actions 机房 IP 下可能触发「验证账号」
+  # 用 Temporam 官方 API 读取自己邮箱里 DeepSeek 发来的验证码（凭据走环境变量/Secrets）
+  email_verification:
+    enabled: true
+    timeout: 120                    # 等待邮箱收到验证码的最长秒数
+    poll: 3                         # 轮询间隔秒数
+    sender_hint: deepseek           # 发件人/主题匹配提示（匹配不到也会读最新邮件）
+    # api_key / email 走环境变量 TEMPORAM_API_KEY / TEMPORAM_EMAIL，不写进仓库
   # 选择器可按需覆盖（DOM 变了改这里，不用改代码）
   selectors:
     input: ["textarea", "div[contenteditable='true']"]
@@ -59,6 +67,10 @@ deepseek_web:
     login_password: ["input[type='password']"]
     login_submit: ["button[type='submit']", "text=登录", "text=登 录", "button:has-text('登录')"]
     cookie_accept: ["text=接受全部", "text=Accept all", "button:has-text('接受全部')", "text=仅接受必要 Cookies"]
+    verify_dialog: ["text=验证账号", "text=验证邮箱", "text=请输入验证码", "text=发送验证码"]
+    verify_code_input: ["input[placeholder*='验证码']", "input[placeholder*='代码']", "input[type='text']"]
+    send_code: ["button:has-text('发送验证码')", "text=发送验证码", "text=获取验证码"]
+    verify_submit: ["button:has-text('验证并登录')", "text=验证并登录", "text=验证"]
 
 video:
   width: 1080
