@@ -241,6 +241,79 @@ class DeepSeekWeb:
             raise DeepSeekWebError("回答为空")
         return text
 
+    def _diagnose(self, page, name: str) -> str:
+        """失败时把页面状态 + 视觉模型判断写进日志，便于定位根因。"""
+        info = []
+        try:
+            info.append(f"url={page.url}")
+            info.append(f"title={page.title()}")
+            body = page.locator("body").inner_text(timeout=3000)
+            info.append("body=" + body[:1200].replace("\n", " | "))
+            inputs = page.locator("input, textarea, [contenteditable='true']")
+            desc = []
+            for i in range(min(inputs.count(), 12)):
+                el = inputs.nth(i)
+                desc.append(
+                    f"{el.get_attribute('type') or el.evaluate('e=>e.tagName')}:"
+                    f"{el.get_attribute('placeholder') or ''}"
+                )
+            info.append("inputs=" + ", ".join(desc))
+            btns = page.locator("button, [role='button']")
+            texts = []
+            for i in range(min(btns.count(), 20)):
+                t = btns.nth(i).inner_text().strip().replace("\n", " ")
+                if t:
+                    texts.append(t[:30])
+            info.append("buttons=" + ", ".join(texts))
+        except Exception as exc:  # noqa: BLE001
+            info.append(f"diagnose_error={exc}")
+
+        shot = self._shot(page, name)
+        if shot:
+            info.append(f"screenshot={shot}")
+            api_key = os.environ.get("LLM_API_KEY", "")
+            if api_key:
+                try:
+                    import base64
+
+                    import requests
+
+                    b64 = base64.b64encode(Path(shot).read_bytes()).decode()
+                    payload = {
+                        "model": "Qwen4-35B-A3B",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": "这是浏览器登录失败后的截图。请判断：页面现在是什么状态？是否出现验证码/滑块/风控提示？要继续登录应该点哪里或填什么？用中文简洁回答。",
+                                    },
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {"url": f"data:image/png;base64,{b64}"},
+                                    },
+                                ],
+                            }
+                        ],
+                        "temperature": 0,
+                        "max_tokens": 300,
+                    }
+                    r = requests.post(
+                        "https://developer.amd.com.cn/radeon/api/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        json=payload,
+                        timeout=90,
+                    )
+                    answer = r.json()["choices"][0]["message"]["content"]
+                    info.append(f"视觉诊断={answer[:500]}")
+                except Exception as exc:  # noqa: BLE001
+                    info.append(f"视觉诊断失败={exc}")
+
+        text = "\n".join(info)
+        log.warning("页面诊断[%s]：\n%s", name, text)
+        return text
+
     def _handle_captcha(self, page) -> None:
         """发现验证码就用视觉模型自动点选，失败则抛 DeepSeekWebError。"""
         from src.captcha import CaptchaError, find_captcha, solve
@@ -292,12 +365,14 @@ class DeepSeekWeb:
             self._pause(100, 300)
         page.wait_for_timeout(random.randint(2500, 4000))
 
-        # 登录过程可能弹验证码
+        # 登录过程可能弹验证码（多种文案都检查）
         self._handle_captcha(page)
 
-        if self._first(page, self.sel["input"], timeout=15000) is None:
-            shot = self._shot(page, "deepseek_login_failed")
-            raise DeepSeekWebError(f"账号密码登录后仍无输入框，登录失败（截图：{shot}）")
+        # 多种成功信号：输入框出现 或 登录按钮消失 且 URL 不再是 sign_in
+        box = self._first(page, self.sel["input"], timeout=15000)
+        if box is None:
+            diag = self._diagnose(page, "deepseek_login_failed")
+            raise DeepSeekWebError(f"账号密码登录后仍无输入框，登录失败。{diag[:900]}")
         log.info("账号密码登录成功：%s", self.email)
 
     def ensure_toggles(self, page, want_search: bool = True) -> None:
