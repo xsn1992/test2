@@ -412,6 +412,21 @@ class DeepSeekWeb:
         log.info("检测到「验证账号」邮箱验证码弹窗，开始自动处理：%s", self.temp_mail_addr)
         started = time.time()
 
+        # 监听验证码发送相关接口，记录真实响应（诊断「验证码发送失败」根因）
+        send_events: list[str] = []
+
+        def _on_resp(resp):
+            u = resp.url
+            if any(k in u.lower() for k in ("email", "verify", "captcha", "code", "sms")):
+                snippet = ""
+                try:
+                    snippet = resp.text()[:200]
+                except Exception:  # noqa: BLE001
+                    pass
+                send_events.append(f"{resp.status} {u.split('?')[0]} body={snippet}")
+
+        page.on("response", _on_resp)
+
         # 1) 点「发送验证码」（真人式）；按钮不存在说明可能已自动发送
         send = self._first_button(page, ["发送验证码", "获取验证码", "重新发送"], timeout=4000)
         if send is not None:
@@ -420,9 +435,25 @@ class DeepSeekWeb:
             page.wait_for_timeout(random.randint(1200, 2200))
 
             # 关键：点发送后 DeepSeek 常弹出极验图形验证码，必须先过它，邮件才会真正发出。
-            # 之前漏了这一步，导致「验证码发送失败，请重试」。
             page.wait_for_timeout(800)
+
+            # 诊断：记录此刻页面文本 / iframe / 网络响应，判断为何「发送失败」
+            try:
+                body_now = page.locator("body").inner_text(timeout=2000)
+                log.info("点发送后页面文本：%s", body_now[:600].replace("\n", " | "))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("读取页面文本失败：%s", exc)
+            try:
+                frames = [f.url for f in page.frames if f != page.main_frame]
+                log.info("点发送后 iframe 数量=%d，urls=%s", len(frames), frames[:5])
+            except Exception:  # noqa: BLE001
+                pass
+            log.info("点发送后验证码相关接口：%s", send_events[-8:] if send_events else "（无）")
+
+            # 尝试过图形验证码（无论 detect 是否命中，让 solve 内部判断）
             self._handle_captcha(page)
+            page.wait_for_timeout(500)
+            log.info("过验证码后接口：%s", send_events[-8:] if send_events else "（无）")
 
         # 2) 轮询 Temporam 邮箱读取验证码
         timeout = int(self.email_verify_cfg.get("timeout", 120))
@@ -436,7 +467,8 @@ class DeepSeekWeb:
             )
         except TempMailError as exc:
             shot = self._shot(page, "deepseek_email_verify_timeout")
-            raise DeepSeekWebError(f"读取邮箱验证码失败：{exc}（截图：{shot}）") from exc
+            diag = f"；发送接口={send_events[-6:]}" if send_events else "；发送接口=（无记录）"
+            raise DeepSeekWebError(f"读取邮箱验证码失败：{exc}（截图：{shot}）{diag}") from exc
 
         # 3) 真人式逐字填入验证码
         code_box = self._first(page, self.sel["verify_code_input"], timeout=6000)

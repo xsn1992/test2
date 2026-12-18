@@ -59,28 +59,56 @@ def _first(page, keys: list[str], timeout: int = 1500):
 
 
 def is_email_verify_dialog(page) -> bool:
-    """「验证账号」邮箱验证码弹窗不是图形验证码，交给 deepseek_web 处理。"""
-    try:
-        body = page.locator("body").inner_text(timeout=2500)
-    except Exception:  # noqa: BLE001
+    """「验证账号」邮箱验证码弹窗不是图形验证码，交给 deepseek_web 处理。
+
+    若同时出现极验图形验证码提示，说明当前在过人机验证，不算邮箱弹窗。
+    """
+    text = _all_text(page)
+    # 极验图形验证码优先：出现「找不同 / 点选字母」提示时，当前是图形验证而非邮箱弹窗
+    if any(k in text for k in ("与所在行其他对象不同", "点击与所在行", "属于此组的两个字母")):
         return False
-    if "发送验证码" in body or "验证并登录" in body:
+    if "发送验证码" in text or "验证并登录" in text:
         return True
-    return "验证账号" in body and "验证码" in body
+    return "验证账号" in text and "验证码" in text
+
+
+def _all_text(page) -> str:
+    """合并主页面 + 所有 iframe 的文本（极验验证码提示词常在 iframe 里）。"""
+    parts = []
+    try:
+        parts.append(page.locator("body").inner_text(timeout=2000))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for f in page.frames:
+            if f == page.main_frame:
+                continue
+            try:
+                parts.append(f.locator("body").inner_text(timeout=1200))
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+    return "\n".join(parts)
 
 
 def captcha_kind(page) -> str:
     """返回 'find_diff'（找不同）/ 'letters'（点选字母）/ ''（无图形验证码）。"""
     if is_email_verify_dialog(page):
         return ""
-    try:
-        body = page.locator("body").inner_text(timeout=2500)
-    except Exception:  # noqa: BLE001
-        body = ""
-    if any(k in body for k in ("与所在行其他对象不同", "不同的对象", "找出不同", "其他对象不同")):
+    body = _all_text(page)
+    if any(k in body for k in ("与所在行其他对象不同", "不同的对象", "找出不同", "其他对象不同", "点击与所在行")):
         return "find_diff"
     if any(k in body for k in ("属于此组的两个字母", "两个字母", "点击属于此组")):
         return "letters"
+    # 兜底：页面存在明显的极验/验证码 iframe 或 canvas 也算图形验证码
+    try:
+        if page.locator("iframe[title*='验证'], iframe[src*='captcha'], iframe[src*='geetest']").count() > 0:
+            return "find_diff"
+        if page.locator("canvas").count() > 0 and "验证" in body:
+            return "find_diff"
+    except Exception:  # noqa: BLE001
+        pass
     return ""
 
 
