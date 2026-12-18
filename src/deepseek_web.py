@@ -109,6 +109,9 @@ class DeepSeekWeb:
         self.headless = cfg.get("headless", True)
         self.timeout = int(cfg.get("timeout", 300))
         self.web_search = cfg.get("web_search", True)
+        # 深度思考(R1)会大幅拖慢回答（实测常在 240s 超时）且易输出结构跑偏；
+        # 时效性靠联网搜索保证即可，默认关掉深度思考换取稳定快速。
+        self.deep_thinking = cfg.get("deep_thinking", False)
         self.require_toggles = cfg.get("require_toggles", True)
         self.email = cfg.get("email") or os.environ.get("DEEPSEEK_EMAIL", "")
         self.password = cfg.get("password") or os.environ.get("DEEPSEEK_PASSWORD", "")
@@ -263,8 +266,8 @@ class DeepSeekWeb:
                 self._human_click(page, nc)
                 page.wait_for_timeout(random.randint(900, 1600))
 
-            # 每次运行都强制检查「深度思考」和「联网搜索」是否打开
-            self.ensure_toggles(page, want_search=use_search)
+            # 每次运行都强制检查开关：联网搜索必开，深度思考按配置（默认关，避免超时）
+            self.ensure_toggles(page, want_search=use_search, want_thinking=self.deep_thinking)
 
             # 输入
             box = self._first(page, self.sel["input"], timeout=20000)
@@ -636,10 +639,10 @@ class DeepSeekWeb:
             raise DeepSeekWebError(f"账号密码登录后仍无输入框，登录失败。{diag[:900]}")
         log.info("账号密码登录成功：%s", self.email)
 
-    def ensure_toggles(self, page, want_search: bool = True) -> None:
-        """每次调用都检查并确保「深度思考」「联网搜索」两个开关处于开启状态。"""
+    def ensure_toggles(self, page, want_search: bool = True, want_thinking: bool = False) -> None:
+        """每次调用都检查「深度思考」「联网搜索」开关，按配置决定开/关。"""
         for name, key, want in (
-            ("深度思考", "deep_thinking", True),
+            ("深度思考", "deep_thinking", want_thinking),
             ("联网搜索", "web_search", want_search),
         ):
             btn = self._first(page, self.sel[key], timeout=6000)
@@ -687,34 +690,50 @@ class DeepSeekWeb:
             return False
 
     def _wait_answer(self, page) -> str:
-        """流式输出：文本连续稳定且「停止生成」消失才算完成。"""
+        """流式输出完成判定：以「停止生成」按钮消失为准，辅以文本长度不再增长。
+
+        不用「文本完全相同」判定——联网回答的 inner_text 每次可能带细微空白差异，
+        强求完全相同会一直无法判定完成直到超时（实测踩坑）。
+        """
         deadline = time.time() + self.timeout
         last_text = ""
+        last_len = -1
         stable = 0
+        ever_had_text = False
 
         while time.time() < deadline:
-            page.wait_for_timeout(2500)
-
-            # 还在生成？
-            stopping = self._first(page, self.sel["stop"], timeout=800)
-            if stopping is not None:
-                stable = 0
-                last_text = self._read_answer(page)
-                continue
+            page.wait_for_timeout(2000)
 
             cur = self._read_answer(page)
-            if cur and cur == last_text:
+            if cur:
+                ever_had_text = True
+
+            # 还在生成中（停止生成按钮还在）→ 继续等，重置稳定计数
+            stopping = self._first(page, self.sel["stop"], timeout=600)
+            if stopping is not None:
+                stable = 0
+                last_text = cur
+                last_len = len(cur)
+                continue
+
+            # 停止按钮消失：若已有文本且长度连续 2 次不增长，判定完成
+            if cur and len(cur) == last_len:
                 stable += 1
-                if stable >= 3:
+                if stable >= 2:
+                    log.info("回答生成完成（%d 字）", len(cur))
                     return cur
             else:
                 stable = 0
                 last_text = cur
+                last_len = len(cur)
 
-        if last_text:
-            log.warning("等待超时，返回已获取到的部分内容")
+        # 超时兜底：只要拿到过文本就返回（哪怕可能是部分），总比整段回退强
+        if last_text or ever_had_text:
+            log.warning("等待超时，返回已获取到的内容（%d 字）", len(last_text))
             return last_text
-        raise DeepSeekWebError("等待回答超时")
+        # 完全没读到文本——做一次页面诊断，便于定位 DOM 变化
+        diag = self._diagnose(page, "wait_answer_empty")
+        raise DeepSeekWebError(f"等待回答超时且未读到内容。{diag[:600]}")
 
     def _read_answer(self, page) -> str:
         for k in self.sel["answer"]:

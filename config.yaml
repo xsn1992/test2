@@ -33,9 +33,10 @@ llm:
 deepseek_web:
   state_file: deepseek_state.json   # 登录态文件，由 --login 或 --login-auto 生成
   headless: true                    # 服务器/CI 必须 true
-  timeout: 240                      # 等待回答的最长秒数（配合 workflow 总超时，别设太大）
-  web_search: true                  # 是否开启网页版自带的「联网搜索」
-  require_toggles: true             # 每次运行强制检查「深度思考」「联网搜索」开关
+  timeout: 300                      # 等待回答的最长秒数（联网回答较慢，留足余量）
+  web_search: true                  # 联网搜索必开——时效性的来源
+  deep_thinking: false              # 深度思考(R1)默认关：实测导致回答超时+结构跑偏，性价比低
+  require_toggles: true             # 每次运行强制检查开关（联网搜索必开）
   # 账号密码自动登录：凭据走环境变量 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD，不写进仓库
   screenshot_dir: output
   captcha:
