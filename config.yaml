@@ -57,7 +57,8 @@ deepseek_web:
     login_email_tab: ["text=邮箱登录", "text=密码登录", "text=邮箱/密码"]
     login_email: ["input[type='email']", "input[placeholder*='邮箱']"]
     login_password: ["input[type='password']"]
-    login_submit: ["button[type='submit']", "text=登录", "text=登 录"]
+    login_submit: ["button[type='submit']", "text=登录", "text=登 录", "button:has-text('登录')"]
+    cookie_accept: ["text=接受全部", "text=Accept all", "button:has-text('接受全部')", "text=仅接受必要 Cookies"]
 
 video:
   width: 1080

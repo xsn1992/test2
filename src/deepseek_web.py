@@ -79,7 +79,8 @@ DEFAULT_SELECTORS = {
     "login_email_tab": ["text=邮箱登录", "text=密码登录", "text=邮箱/密码"],
     "login_email": ["input[type='email']", "input[placeholder*='邮箱']"],
     "login_password": ["input[type='password']"],
-    "login_submit": ["button[type='submit']", "text=登录", "text=登 录"],
+    "login_submit": ["button[type='submit']", "text=登录", "text=登 录", "button:has-text('登录')"],
+    "cookie_accept": ["text=接受全部", "text=Accept all", "button:has-text('接受全部')", "text=仅接受必要 Cookies"],
 }
 
 
@@ -180,6 +181,8 @@ class DeepSeekWeb:
 
             page.goto(HOME, wait_until="domcontentloaded", timeout=90000)
             page.wait_for_timeout(3000)
+
+            self._accept_cookies(page)
 
             # 验证码：先尝试自动识别（视觉模型点选）
             self._handle_captcha(page)
@@ -330,10 +333,20 @@ class DeepSeekWeb:
         except CaptchaError as exc:
             raise DeepSeekWebError(f"验证码自动识别失败：{exc}") from exc
 
+    def _accept_cookies(self, page) -> None:
+        """Cookie 弹窗会挡住登录按钮，先处理掉。"""
+        btn = self._first(page, self.sel["cookie_accept"], timeout=3000)
+        if btn is not None:
+            log.info("关闭 Cookie 弹窗")
+            self._human_click(page, btn)
+            page.wait_for_timeout(random.randint(600, 1200))
+
     def _login_with_password(self, page) -> None:
         """用邮箱/密码登录（凭据来自环境变量 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD）。"""
         if not self.email or not self.password:
             raise DeepSeekWebError("缺少 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD，无法自动登录")
+
+        self._accept_cookies(page)
 
         btn = self._first(page, self.sel["login"], timeout=8000)
         if btn is not None:
@@ -360,10 +373,16 @@ class DeepSeekWeb:
         submit = self._first(page, self.sel["login_submit"], timeout=4000)
         if submit is not None:
             self._human_click(page, submit)
+            # 真人提交后会等跳转；若还在登录页，再点一次（排除弹窗遮挡/首次点击没生效）
+            page.wait_for_timeout(random.randint(2500, 3500))
+            if "sign_in" in page.url:
+                submit2 = self._first(page, self.sel["login_submit"], timeout=3000)
+                if submit2 is not None:
+                    self._human_click(page, submit2)
         else:
             pass_box.press("Enter")
             self._pause(100, 300)
-        page.wait_for_timeout(random.randint(2500, 4000))
+        page.wait_for_timeout(random.randint(3500, 5000))
 
         # 登录过程可能弹验证码（多种文案都检查）
         self._handle_captcha(page)
