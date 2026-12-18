@@ -19,6 +19,51 @@ from src.prompts import SYSTEM_PROMPT, build_user_prompt
 log = logging.getLogger(__name__)
 
 
+def _repair_json_literals(s: str) -> str:
+    """修复 DeepSeek 网页版输出里「字符串值中间夹裸换行/控制字符」的问题。
+
+    网页版用 inner_text 取回的是渲染后的文本，JSON 字符串值里的 \\n 会被
+    还原成真实换行，导致 json.loads 报 Expecting ',' delimiter。
+    这里做字符级扫描：只在双引号内部、且未被反斜杠转义时，把裸控制字符
+    转成合法转义序列；同时把中文引号等易混字符留在原处不动。
+    """
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in s:
+        if in_str:
+            if escaped:
+                out.append(ch)
+                escaped = False
+                continue
+            if ch == "\\":
+                out.append(ch)
+                escaped = True
+                continue
+            if ch == '"':
+                out.append(ch)
+                in_str = False
+                continue
+            if ch == "\n":
+                out.append("\\n")
+                continue
+            if ch == "\r":
+                out.append("\\r")
+                continue
+            if ch == "\t":
+                out.append("\\t")
+                continue
+            if ord(ch) < 0x20:  # 其它控制字符
+                out.append(" ")
+                continue
+            out.append(ch)
+        else:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+    return "".join(out)
+
+
 def _extract_json(text: str) -> dict:
     text = text.strip()
     text = re.sub(r"^```(?:json)?\s*", "", text)
@@ -26,7 +71,12 @@ def _extract_json(text: str) -> dict:
     start, end = text.find("{"), text.rfind("}")
     if start != -1 and end != -1:
         text = text[start : end + 1]
-    return json.loads(text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        # 网页版 inner_text 会把字符串值里的转义换行还原成真实换行，先修复再解析
+        repaired = _repair_json_literals(text)
+        return json.loads(repaired)
 
 
 def _ask_api(cfg: dict, messages: list[dict]) -> str:
@@ -126,6 +176,8 @@ def _run_one(provider: str, cfg: dict, messages: list[dict]) -> dict:
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             log.warning("[%s] 第 %d 次 JSON 解析/校验失败：%s", provider, attempt, exc)
+            # 打印原始回答前 600 字，便于定位是换行/裸引号/思考过程混入等问题
+            log.warning("[%s] 原始回答片段：%s", provider, content[:600].replace("\n", "\\n"))
             if attempt == 1:
                 msgs = messages + [
                     {"role": "assistant", "content": content},
