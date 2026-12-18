@@ -133,6 +133,15 @@ def render_slides(
     return paths
 
 
+def _run_ffmpeg(cmd: list[str], what: str) -> None:
+    """执行 ffmpeg，失败时把 stderr 尾部写进日志（否则排查只能靠猜）。"""
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if r.returncode != 0:
+        tail = (r.stderr or "")[-2000:]
+        log.error("ffmpeg 失败（%s，rc=%s）：\n%s", what, r.returncode, tail)
+        raise RuntimeError(f"ffmpeg {what} 失败：rc={r.returncode}")
+
+
 def audio_duration(path: Path) -> float:
     r = subprocess.run(
         [
@@ -171,24 +180,26 @@ def build_video(
     concat_txt.write_text("\n".join(lines), encoding="utf-8")
 
     silent = out_path.parent / "silent.mp4"
-    subprocess.run(
+    # 注意：不要用 -vsync（新版 ffmpeg 已移除，会报 Unrecognized option 并返回 234），
+    # 用 -r 直接输出恒定帧率，兼容 ffmpeg 4/5/6/7/8/9。
+    _run_ffmpeg(
         [
             "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-            "-vsync", "vfr", "-pix_fmt", "yuv420p", "-r", str(fps), str(silent),
+            "-r", str(fps), "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            str(silent),
         ],
-        check=True,
-        capture_output=True,
+        "合成画面",
     )
 
     if audio and audio.exists():
-        subprocess.run(
+        _run_ffmpeg(
             [
                 "ffmpeg", "-y", "-i", str(silent), "-i", str(audio),
                 "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
-                "-shortest", str(out_path),
+                "-shortest", "-movflags", "+faststart", str(out_path),
             ],
-            check=True,
-            capture_output=True,
+            "混入配音",
         )
     else:
         shutil.move(str(silent), str(out_path))
