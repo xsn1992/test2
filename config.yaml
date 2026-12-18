@@ -39,8 +39,12 @@ deepseek_web:
   # 账号密码自动登录：凭据走环境变量 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD，不写进仓库
   screenshot_dir: output
   captcha:
-    enabled: true                   # 点选验证码自动识别（视觉模型）
-    model: Qwen4-35B-A3B            # 视觉模型（AMD 网关可用；识别失败会重试换刷新）
+    enabled: true                   # 图形验证码自动识别（视觉模型）
+    # 实测 DeepSeek-V4.1-Flash 能稳定识别「找不同」题并返回坐标；Qwen/ Hy4 常返回空
+    model: DeepSeek-V4.1-Flash
+    models:                         # 多模型轮换（投票时用，抗单点限流）
+      - DeepSeek-V4.1-Flash
+    votes: 5                        # 每次识别调用几次取众数坐标（抗单次误判）
     retries: 3
     timeout: 90
     max_attempts: 5

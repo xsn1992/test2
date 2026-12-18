@@ -419,6 +419,11 @@ class DeepSeekWeb:
             self._human_click(page, send)
             page.wait_for_timeout(random.randint(1200, 2200))
 
+            # 关键：点发送后 DeepSeek 常弹出极验图形验证码，必须先过它，邮件才会真正发出。
+            # 之前漏了这一步，导致「验证码发送失败，请重试」。
+            page.wait_for_timeout(800)
+            self._handle_captcha(page)
+
         # 2) 轮询 Temporam 邮箱读取验证码
         timeout = int(self.email_verify_cfg.get("timeout", 120))
         poll = float(self.email_verify_cfg.get("poll", 3))
