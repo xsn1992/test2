@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.env
+output/
+cookies.json
+deepseek_state.json
+.venv/

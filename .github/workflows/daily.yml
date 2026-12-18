@@ -1,0 +1,94 @@
+name: market-briefing
+
+on:
+  schedule:
+    # ===== 每天 3 条（北京时间）=====
+    # 频次从 6 条降到 3 条，减少访问频次以降低 DeepSeek 网页版风控概率
+    # 周一到周五自动判定为「交易日」点评 A 股；周六周日自动判定为「周末」点评外围+政策
+    - cron: '0 1 * * *'       # 09:00 北京时间 早报
+    - cron: '0 4 * * *'       # 12:00 北京时间 午报
+    - cron: '0 10 * * *'      # 18:00 北京时间 晚报
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: '时段（留空自动判定）'
+        required: false
+        default: ''
+        type: choice
+        options: ['', 'morning', 'noon', 'evening']
+      mode:
+        description: '交易日/周末（留空自动判定）'
+        required: false
+        default: ''
+        type: choice
+        options: ['', 'trading', 'weekend']
+
+permissions:
+  contents: write      # 需要写 release 上传视频
+
+jobs:
+  build:
+    # 默认用 GitHub 托管 runner（Azure 机房 IP，每次不同，DeepSeek 网页版易风控）。
+    # 想控 IP：在仓库 Settings → Secrets and variables → Variables 新建
+    #   RUNNER_LABEL = self-hosted
+    # 就会改用你自建的 runner（家宽固定 IP）。
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 40
+    env:
+      DEEPSEEK_STATE_B64: ${{ secrets.DEEPSEEK_STATE_B64 }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 安装系统依赖（仅 Linux）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-noto-cjk
+
+      - name: 安装 Python 依赖
+        run: pip install -r requirements.txt
+
+      - name: 安装 Playwright 浏览器
+        run: playwright install --with-deps chromium
+
+      - name: 还原 DeepSeek 登录态（provider=deepseek_web 时需要）
+        if: env.DEEPSEEK_STATE_B64 != ''
+        shell: bash
+        run: echo "$DEEPSEEK_STATE_B64" | base64 -d > deepseek_state.json
+
+      - name: 运行主流程
+        shell: bash
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          WECHAT_WEBHOOK: ${{ secrets.WECHAT_WEBHOOK }}
+          WECHAT_KEY: ${{ secrets.WECHAT_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_SLOT: ${{ github.event.inputs.slot }}
+          INPUT_MODE: ${{ github.event.inputs.mode }}
+        run: |
+          EXTRA=""
+          if [ -n "$INPUT_SLOT" ]; then EXTRA="$EXTRA --slot $INPUT_SLOT"; fi
+          if [ -n "$INPUT_MODE" ]; then EXTRA="$EXTRA --mode $INPUT_MODE"; fi
+          python -m src.main $EXTRA
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-output
+          path: output/
+          retention-days: 7

@@ -1,0 +1,250 @@
+"""主流程：判定时段 → 联网大模型写稿 → 合规清洗 → TTS → 出片 → 推送飞书/钉钉/企业微信。"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from src.analyze import analyze, is_login_failure  # noqa: E402
+from src.host import upload_to_release  # noqa: E402
+from src.llm import LLMError  # noqa: E402
+from src.market import fetch_all  # noqa: E402
+from src.notify import notify_all  # noqa: E402
+from src.render_video import build_video, render_slides  # noqa: E402
+from src.sanitize import is_clean, sanitize_payload  # noqa: E402
+from src.slot import (  # noqa: E402
+    detect_mode,
+    detect_slot,
+    now_bj,
+    slot_label,
+    weekday_cn,
+)
+from src.tts import synthesize  # noqa: E402
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+log = logging.getLogger("main")
+
+
+def load_cfg() -> dict:
+    with (ROOT / "config.yaml").open(encoding="utf-8") as fh:
+        return yaml.safe_load(fh)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--slot", choices=["morning", "noon", "evening"], default=None)
+    parser.add_argument("--mode", choices=["trading", "weekend"], default=None)
+    parser.add_argument("--no-notify", action="store_true")
+    args = parser.parse_args()
+
+    cfg = load_cfg()
+    env = dict(os.environ)
+
+    dt = now_bj()
+    date_str = dt.strftime("%Y-%m-%d")
+    slot = args.slot or detect_slot(dt)
+    mode = args.mode or detect_mode(dt)
+    label = slot_label(slot, mode)
+    log.info("时段：%s（%s），日期：%s", label, mode, date_str)
+
+    # 定时触发时加一点随机延迟，避免每天整点分秒不差，看起来更像人工
+    jitter = int(cfg.get("runtime", {}).get("startup_jitter_seconds", 0))
+    if jitter > 0 and os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+        wait = random.randint(0, jitter)
+        log.info("随机延迟 %d 秒后开始", wait)
+        time.sleep(wait)
+
+    out_dir = ROOT / "output" / f"{date_str}_{slot}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---------- 1) 抓行情（网关不支持联网搜索，必须自己取数） ----------
+    data = fetch_all(date_str)
+    if data.get("indices"):
+        log.info("行情快照：%s", [f"{i['name']} {i['pct']:+.2f}%" for i in data["indices"]])
+    else:
+        log.warning("未取到行情数据，将让模型做定性描述")
+
+    # ---------- 2) 大模型写稿 ----------
+    llm_cfg = {
+        **cfg.get("llm", {}),
+        "api_key": env.get("LLM_API_KEY", ""),
+        "base_url": env.get("LLM_BASE_URL") or "https://developer.amd.com.cn/radeon/api/v1",
+        "models": cfg.get("llm", {}).get("models") or ["DeepSeek-V4.1-Flash", "Hy4-flash"],
+        "deepseek_web": cfg.get("deepseek_web", {}),
+    }
+    providers = llm_cfg.get("providers") or [llm_cfg.get("provider", "api")]
+    if "api" in providers and not llm_cfg["api_key"]:
+        log.error("provider 列表包含 api，但缺少 LLM_API_KEY")
+        return 1
+
+    # ---- 容错：DeepSeek 网页版登录失败/调用失败时，立刻通过企业微信告警 ----
+    notify_on = not args.no_notify
+
+    def _alert(title: str, lines: list[str]) -> None:
+        if not notify_on:
+            log.warning("（已禁用推送）告警：%s %s", title, " | ".join(lines))
+            return
+        try:
+            r = notify_all(env, title, lines)
+            log.info("告警推送结果：%s", r)
+        except Exception as alert_exc:  # noqa: BLE001
+            log.error("告警推送异常：%s", alert_exc)
+
+    def _on_provider_error(provider: str, exc: Exception) -> None:
+        if provider != "deepseek_web":
+            return
+        reason = str(exc)[:300]
+        if is_login_failure(exc):
+            log.warning("DeepSeek 网页版登录失败，走告警 + 回退：%s", reason)
+            _alert(
+                f"⚠️ DeepSeek 网页版登录失败 · {date_str}",
+                [
+                    f"时段：{label}",
+                    f"原因：{reason}",
+                    "处理：已自动回退到备用 API 继续生成，本次内容不受影响。",
+                    "你需要做的：在能开浏览器的电脑上重新执行 `python -m src.deepseek_web --login` 扫码登录，",
+                    "然后把新的 deepseek_state.json 做 base64 更新到仓库 Secret `DEEPSEEK_STATE_B64`。",
+                ],
+            )
+        else:
+            _alert(
+                f"⚠️ DeepSeek 网页版调用失败（已自动回退）· {date_str}",
+                [
+                    f"时段：{label}",
+                    f"原因：{reason}",
+                    "处理：已自动回退到备用 API 继续生成，本次内容不受影响。",
+                ],
+            )
+
+    try:
+        payload = analyze(
+            slot, mode, date_str, weekday_cn(dt), data, llm_cfg, on_error=_on_provider_error
+        )
+    except LLMError as exc:
+        log.error("全部 provider 均失败：%s", exc)
+        _alert(
+            f"❌ 本期内容生成失败 · {date_str}",
+            [f"时段：{label}", f"原因：{str(exc)[:300]}", "处理：本期没有视频，请检查密钥/网络/额度后手动重跑 workflow。"],
+        )
+        return 3
+
+    (out_dir / "script_raw.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    # ---------- 2) 合规清洗 ----------
+    clean, changes = sanitize_payload(payload)
+    (out_dir / "compliance_report.json").write_text(
+        json.dumps(changes, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    if changes:
+        log.warning("合规清洗改动了 %d 处，详见 compliance_report.json", len(changes))
+    if not is_clean(clean):
+        log.error("清洗后仍有残留风险，终止")
+        return 2
+
+    payload = clean
+    (out_dir / "script.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    # 人读版文案（方便你直接复制做抖音标题/简介）
+    brief_lines = [
+        f"# {label} · {date_str}",
+        "",
+        f"**标题**：{payload.get('headline', '')}",
+        "",
+    ]
+    if payload.get("highlights"):
+        brief_lines.append("**要点**：")
+        brief_lines += [f"- {h}" for h in payload["highlights"]]
+        brief_lines.append("")
+    for i, sec in enumerate(payload.get("sections", []), 1):
+        brief_lines += [f"## {i}. {sec.get('title', '')}", "", sec.get("content", ""), ""]
+    if payload.get("disclaimer"):
+        brief_lines += ["---", "", payload["disclaimer"], ""]
+    (out_dir / "brief.md").write_text("\n".join(brief_lines), encoding="utf-8")
+
+    # ---------- 3) TTS ----------
+    audio = None
+    tts_cfg = cfg.get("tts", {})
+    if tts_cfg.get("enabled", True):
+        full_text = "。".join(
+            [payload.get("headline", "")]
+            + [s.get("content", "") for s in payload.get("sections", [])]
+            + [payload.get("disclaimer", "")]
+        )
+        audio_path = out_dir / "voice.mp3"
+        if synthesize(
+            full_text,
+            tts_cfg.get("voice", "zh-CN-YunxiNeural"),
+            tts_cfg.get("rate", "+0%"),
+            audio_path,
+        ):
+            audio = audio_path
+            log.info("语音合成完成")
+
+    # ---------- 4) 出片 ----------
+    slides = render_slides(payload, out_dir / "slides", date_str, label)
+    video_path = build_video(
+        slides,
+        audio,
+        out_dir / "final.mp4",
+        fps=cfg["video"].get("fps", 30),
+        base_seconds=cfg["video"].get("slide_seconds", 5),
+    )
+    log.info("视频生成完成：%s", video_path)
+
+    # ---------- 5) 上传拿下载链接（可选） ----------
+    video_url = ""
+    if cfg.get("host", {}).get("github_release", True):
+        video_url = upload_to_release(video_path, tag=f"{date_str}-{slot}")
+        if video_url:
+            log.info("下载链接：%s", video_url)
+
+    # ---------- 6) 推送 ----------
+    if args.no_notify:
+        log.info("跳过推送")
+        return 0
+
+    title = f"{label} · {date_str}"
+    lines = [f"【{payload.get('headline', '')}】"]
+    for sec in payload.get("sections", [])[:2]:
+        lines.append(f"· {sec.get('title', '')}：{sec.get('content', '')[:60]}…")
+    lines.append("")
+    lines.append("完整视频见下方附件或链接。")
+
+    results = notify_all(
+        env,
+        title,
+        lines,
+        video_path=video_path,
+        video_url=video_url,
+        docs=[
+            out_dir / "brief.md",
+            out_dir / "script.json",
+            out_dir / "compliance_report.json",
+        ],
+    )
+    (out_dir / "notify_result.json").write_text(
+        json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    log.info("推送结果：%s", results)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

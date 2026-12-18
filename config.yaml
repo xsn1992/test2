@@ -1,0 +1,72 @@
+llm:
+  # provider 级联：按顺序尝试，前一个失败自动换下一个
+  #   deepseek_web  Playwright 驱动 DeepSeek 网页版（免费 + 自带联网搜索，但看出口 IP）
+  #   api           OpenAI 兼容接口（AMD 网关等），不看出口 IP 类型，稳定
+  # 推荐在 GitHub 托管 runner 上用 [deepseek_web, api]：
+  #   网页版能用就用，被风控/超时/登录失效时自动退回 API，保证不断更。
+  providers:
+    - deepseek_web
+    - api
+  # 单 provider 写法（兼容旧配置，providers 存在时以 providers 为准）
+  # provider: api
+
+  # 主模型 + 备用模型（按顺序回退，前一个彻底失败才换下一个）
+  models:
+    - DeepSeek-V4.1-Flash
+    - Hy4-flash
+  temperature: 0.7
+  max_tokens: 3000
+
+  # ---- 免费网关的重试与等待策略 ----
+  timeout: 180          # 单次请求超时（秒）
+  max_retries: 4        # 每个模型最多重试几次（含首次）
+  base_wait: 3          # 首次退避秒数，之后指数增长
+  max_wait: 60          # 单次等待上限
+
+  # 透传给网关的额外参数
+  extra_body: {}
+  # 网关唯一支持的内置插件：response-healing（自动修复畸形 JSON）
+  plugins:
+    - id: response-healing
+
+# ===== DeepSeek 网页版（provider: deepseek_web 时生效）=====
+deepseek_web:
+  state_file: deepseek_state.json   # 登录态文件，由 --login 生成
+  headless: true                    # 服务器/CI 必须 true
+  timeout: 300                      # 等待回答的最长秒数
+  web_search: true                  # 是否开启网页版自带的「联网搜索」
+  screenshot_dir: output
+  # 选择器可按需覆盖（DOM 变了改这里，不用改代码）
+  selectors:
+    input: ["textarea", "div[contenteditable='true']"]
+    send: ["div[role='button'][aria-label*='发送']", "button[type='submit']"]
+    web_search: ["text=联网搜索"]
+    stop: ["text=停止生成", "text=停止回答"]
+    answer: ["div.ds-markdown", ".ds-markdown"]
+    new_chat: ["text=开启新对话", "text=新建对话"]
+    login: ["text=登录"]
+
+video:
+  width: 1080
+  height: 1920
+  fps: 30
+  # 每张幻灯片的基准停留秒数（会被 TTS 音频时长等比缩放）
+  slide_seconds: 5
+
+tts:
+  enabled: true
+  voice: zh-CN-YunxiNeural
+  rate: "+5%"
+
+host:
+  # 把成片传到 GitHub Release，拿到公开下载链接（公开仓库免登录可下载）
+  github_release: true
+
+notify:
+  # 通道配置全部走环境变量（见 .env.example），这里只留开关
+  enabled: true
+
+runtime:
+  # 定时触发时随机延迟 0~N 秒再开始，避免每天整点分秒不差（手动触发不受影响）
+  startup_jitter_seconds: 300
+
