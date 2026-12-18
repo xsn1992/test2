@@ -1,23 +1,27 @@
-"""用 Playwright 驱动 DeepSeek 网页版（免费 + 自带联网搜索）。
+"""用 Playwright 驱动 DeepSeek 网页版（免费 + 自带联网搜索 + 深度思考）。
 
 为什么这么做：DeepSeek 官方 API 不联网，但网页版/App 有免费的联网搜索。
-这里用浏览器自动化模拟真人操作：打开页面 → 开启「联网搜索」→ 输入 → 等回答 → 取文本。
+这里用浏览器自动化模拟真人操作：打开页面 → 登录（账号密码 + 自动识别点选验证码）
+→ 检查「深度思考」「联网搜索」两个开关都打开 → 输入 → 等回答 → 取文本。
 
 必须知道的几件事：
-  1. 需要先登录一次（手机号/扫码），登录态存成 storage_state 文件复用。
-  2. 网页版有每日额度限制（2026-11 起对长对话限额），超额会提示。
-  3. DOM 会变，所有选择器都放在 config.yaml 的 deepseek_web.selectors 里，
-     失效时改配置即可，不用改代码。
-  4. 出口 IP 很重要：GitHub Actions 的机房 IP 容易触发风控，
-     建议在固定家庭宽带的机器上跑，或只在本机跑这一步。
+  1. 登录态存成 storage_state 文件复用；登录态失效时可用账号密码自动重登。
+  2. 登录遇到「点击属于此组的两个字母」验证码时，用视觉模型识别坐标并点选。
+  3. 网页版有每日额度限制（2026-11 起对长对话限额），超额会提示。
+  4. DOM 会变，所有选择器都放在 config.yaml 的 deepseek_web.selectors 里。
+  5. 出口 IP 很重要：GitHub Actions 机房 IP 容易触发风控。
 
-首次登录：
+首次登录（人工扫码）：
   python -m src.deepseek_web --login
+自动登录（账号密码 + 验证码识别，凭据走环境变量）：
+  DEEPSEEK_EMAIL=xxx DEEPSEEK_PASSWORD=xxx python -m src.deepseek_web --login-auto
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
+import random
 import time
 from pathlib import Path
 
@@ -25,18 +29,31 @@ log = logging.getLogger(__name__)
 
 HOME = "https://chat.deepseek.com/"
 
+# 尽量把 Playwright 痕迹抹掉：webdriver / 语言 / 插件 / window.chrome / 屏幕尺寸
 STEALTH_JS = """
 Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh']});
-Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-window.chrome = { runtime: {} };
+Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh', 'en']});
+Object.defineProperty(navigator, 'plugins', {get: () => [
+  {name:'Chrome PDF Plugin', filename:'internal-pdf-viewer'},
+  {name:'Chrome PDF Viewer', filename:'mhjfbmdgcfjbbpaeojofohoefgiehjai'},
+  {name:'Native Client', filename:'internal-nacl-plugin'}
+]});
+Object.defineProperty(navigator, 'hardwareConcurrency', {get: () => 8});
+Object.defineProperty(navigator, 'deviceMemory', {get: () => 8});
+window.chrome = { runtime: {}, loadTimes: function(){}, csi: function(){} };
+Object.defineProperty(screen, 'width', {get: () => 1920});
+Object.defineProperty(screen, 'height', {get: () => 1080});
+Object.defineProperty(screen, 'availWidth', {get: () => 1920});
+Object.defineProperty(screen, 'availHeight', {get: () => 1040});
 """
 
+# 只保留真实浏览器会带的参数；不要 --enable-automation / --disable-blink-features 之外的自动化痕迹
 LAUNCH_ARGS = [
     "--disable-blink-features=AutomationControlled",
-    "--no-sandbox",
     "--disable-dev-shm-usage",
-    "--disable-gpu",
+    "--lang=zh-CN",
+    "--start-maximized",
+    "--window-size=1440,900",
 ]
 
 UA = (
@@ -52,11 +69,17 @@ DEFAULT_SELECTORS = {
         "button[aria-label*='发送']",
         "button[type='submit']",
     ],
-    "web_search": ["text=联网搜索"],
+    "deep_thinking": ["text=深度思考", "text=深度思考(R1)", "text=深度思考（R1）"],
+    "web_search": ["text=联网搜索", "text=智能搜索", "text=搜索"],
     "stop": ["text=停止生成", "text=停止回答", "text=停止输出"],
     "answer": ["div.ds-markdown", ".ds-markdown", "div[class*='markdown']"],
     "new_chat": ["text=开启新对话", "text=新建对话"],
     "login": ["text=登录", "text=Log in"],
+    # 自动登录用：邮箱/密码页
+    "login_email_tab": ["text=邮箱登录", "text=密码登录", "text=邮箱/密码"],
+    "login_email": ["input[type='email']", "input[placeholder*='邮箱']"],
+    "login_password": ["input[type='password']"],
+    "login_submit": ["button[type='submit']", "text=登录", "text=登 录"],
 }
 
 
@@ -71,11 +94,50 @@ class DeepSeekWeb:
         self.headless = cfg.get("headless", True)
         self.timeout = int(cfg.get("timeout", 300))
         self.web_search = cfg.get("web_search", True)
+        self.require_toggles = cfg.get("require_toggles", True)
+        self.email = cfg.get("email") or os.environ.get("DEEPSEEK_EMAIL", "")
+        self.password = cfg.get("password") or os.environ.get("DEEPSEEK_PASSWORD", "")
         self.screenshot_dir = Path(cfg.get("screenshot_dir", "output"))
+        self.captcha_cfg = cfg.get("captcha") or {}
         sel = cfg.get("selectors") or {}
         self.sel = {**DEFAULT_SELECTORS, **sel}
 
     # ---------- 内部工具 ----------
+    @staticmethod
+    def _pause(min_ms: int = 80, max_ms: int = 350) -> None:
+        """真人操作都会有停顿，别用固定值。"""
+        time.sleep(random.uniform(min_ms, max_ms) / 1000.0)
+
+    @staticmethod
+    def _human_click(page, loc) -> None:
+        """先把鼠标移动到目标附近再点，避免瞬移到元素中心。"""
+        try:
+            box = loc.bounding_box()
+            if box:
+                x = box["x"] + box["width"] * random.uniform(0.25, 0.75)
+                y = box["y"] + box["height"] * random.uniform(0.25, 0.75)
+                page.mouse.move(x - random.randint(20, 80), y - random.randint(10, 40), steps=8)
+                page.mouse.move(x, y, steps=12)
+                page.wait_for_timeout(random.randint(60, 180))
+                page.mouse.click(x, y)
+            else:
+                loc.click()
+        except Exception:  # noqa: BLE001
+            loc.click()
+        DeepSeekWeb._pause(120, 400)
+
+    @staticmethod
+    def _human_type(loc, text: str) -> None:
+        """逐字输入 + 随机间隔，模拟真人敲键盘。"""
+        try:
+            loc.click()
+            for ch in text:
+                loc.press_sequentially(ch, delay=0)
+                time.sleep(random.uniform(0.03, 0.11))
+        except Exception:  # noqa: BLE001
+            loc.fill(text)
+        DeepSeekWeb._pause(200, 600)
+
     def _first(self, page, keys: list[str], timeout: int = 8000):
         for k in keys:
             try:
@@ -102,17 +164,12 @@ class DeepSeekWeb:
         except ImportError as exc:
             raise DeepSeekWebError("未安装 playwright：pip install playwright && playwright install chromium") from exc
 
-        if not Path(self.state_file).exists():
-            raise DeepSeekWebError(
-                f"缺少登录态 {self.state_file}，请先运行：python -m src.deepseek_web --login"
-            )
-
         use_search = self.web_search if web_search is None else web_search
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=self.headless, args=LAUNCH_ARGS)
             ctx = browser.new_context(
-                storage_state=self.state_file,
+                storage_state=self.state_file if Path(self.state_file).exists() else None,
                 locale="zh-CN",
                 timezone_id="Asia/Shanghai",
                 viewport={"width": 1440, "height": 900},
@@ -124,32 +181,31 @@ class DeepSeekWeb:
             page.goto(HOME, wait_until="domcontentloaded", timeout=90000)
             page.wait_for_timeout(3000)
 
-            # 登录态检查
-            if "sign_in" in page.url or self._first(page, self.sel["login"], timeout=3000):
-                shot = self._shot(page, "deepseek_login_required")
-                browser.close()
-                raise DeepSeekWebError(f"登录态失效，请重新执行 --login（截图：{shot}）")
+            # 验证码：先尝试自动识别（视觉模型点选）
+            self._handle_captcha(page)
 
-            # 风控/验证码检查（触发时人工过，同时算登录失败告警）
-            risk = self._first(
-                page,
-                ["text=请完成安全验证", "text=人机验证", "text=Verify you are human", "text=请完成验证"],
-                timeout=1500,
-            )
-            if risk is not None:
-                shot = self._shot(page, "deepseek_captcha")
-                browser.close()
-                raise DeepSeekWebError(f"触发安全验证/验证码，需要人工处理（截图：{shot}）")
+            # 登录态检查；失效时尝试账号密码自动登录
+            if "sign_in" in page.url or self._first(page, self.sel["login"], timeout=3000):
+                if self.email and self.password:
+                    log.info("检测到未登录，用账号密码自动登录：%s", self.email)
+                    self._login_with_password(page)
+                    self._handle_captcha(page)
+                    ctx.storage_state(path=self.state_file)
+                else:
+                    shot = self._shot(page, "deepseek_login_required")
+                    browser.close()
+                    raise DeepSeekWebError(
+                        f"登录态失效且没有配置账号密码，请执行 --login（截图：{shot}）"
+                    )
 
             # 新对话，避免上下文干扰
             nc = self._first(page, self.sel["new_chat"], timeout=4000)
             if nc:
-                nc.click()
-                page.wait_for_timeout(1500)
+                self._human_click(page, nc)
+                page.wait_for_timeout(random.randint(900, 1600))
 
-            # 开启联网搜索
-            if use_search:
-                self._toggle_web_search(page)
+            # 每次运行都强制检查「深度思考」和「联网搜索」是否打开
+            self.ensure_toggles(page, want_search=use_search)
 
             # 输入
             box = self._first(page, self.sel["input"], timeout=20000)
@@ -158,17 +214,17 @@ class DeepSeekWeb:
                 browser.close()
                 raise DeepSeekWebError(f"未找到输入框（截图：{shot}）")
 
-            box.click()
-            page.wait_for_timeout(400)
-            box.fill(prompt)
-            page.wait_for_timeout(800)
+            self._human_click(page, box)
+            self._human_type(box, prompt)
+            page.wait_for_timeout(random.randint(500, 1000))
 
             # 发送
             btn = self._first(page, self.sel["send"], timeout=5000)
             if btn is not None:
-                btn.click()
+                self._human_click(page, btn)
             else:
                 box.press("Enter")
+                self._pause(100, 300)
 
             log.info("已提交，等待回答（最长 %ss）…", self.timeout)
             text = self._wait_answer(page)
@@ -185,32 +241,108 @@ class DeepSeekWeb:
             raise DeepSeekWebError("回答为空")
         return text
 
-    def _toggle_web_search(self, page) -> None:
-        """点开联网搜索。默认新对话下是关闭的，点一次即开启。"""
-        btn = self._first(page, self.sel["web_search"], timeout=6000)
-        if btn is None:
-            log.warning("未找到「联网搜索」按钮，跳过（模型将不带检索）")
+    def _handle_captcha(self, page) -> None:
+        """发现验证码就用视觉模型自动点选，失败则抛 DeepSeekWebError。"""
+        from src.captcha import CaptchaError, find_captcha, solve
+
+        if find_captcha(page) is None:
             return
+        log.info("检测到验证码，尝试自动识别…")
+        cfg = {**self.captcha_cfg}
+        cfg.setdefault("api_key", os.environ.get("LLM_API_KEY", ""))
+        cfg.setdefault("base_url", os.environ.get("LLM_BASE_URL", "https://developer.amd.com.cn/radeon/api/v1"))
+        cfg.setdefault("screenshot_dir", str(self.screenshot_dir))
         try:
-            active = self._is_active(btn)
-            if active:
-                log.info("联网搜索已是开启状态")
-                return
-            btn.click()
-            page.wait_for_timeout(1200)
-            if self._is_active(btn):
-                log.info("联网搜索已开启")
+            solve(page, cfg, screenshot_dir=str(self.screenshot_dir))
+        except CaptchaError as exc:
+            raise DeepSeekWebError(f"验证码自动识别失败：{exc}") from exc
+
+    def _login_with_password(self, page) -> None:
+        """用邮箱/密码登录（凭据来自环境变量 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD）。"""
+        if not self.email or not self.password:
+            raise DeepSeekWebError("缺少 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD，无法自动登录")
+
+        btn = self._first(page, self.sel["login"], timeout=8000)
+        if btn is not None:
+            self._human_click(page, btn)
+            page.wait_for_timeout(random.randint(1000, 1800))
+
+        # 有些页面默认展示扫码登录，需要切到「密码登录/邮箱登录」
+        tab = self._first(page, self.sel["login_email_tab"], timeout=3000)
+        if tab is not None:
+            self._human_click(page, tab)
+            page.wait_for_timeout(random.randint(900, 1500))
+
+        email_box = self._first(page, self.sel["login_email"], timeout=8000)
+        pass_box = self._first(page, self.sel["login_password"], timeout=8000)
+        if email_box is None or pass_box is None:
+            shot = self._shot(page, "deepseek_login_form_not_found")
+            raise DeepSeekWebError(f"未找到登录表单（截图：{shot}）")
+
+        self._human_type(email_box, self.email)
+        self._pause(250, 700)
+        self._human_type(pass_box, self.password)
+        page.wait_for_timeout(random.randint(400, 900))
+
+        submit = self._first(page, self.sel["login_submit"], timeout=4000)
+        if submit is not None:
+            self._human_click(page, submit)
+        else:
+            pass_box.press("Enter")
+            self._pause(100, 300)
+        page.wait_for_timeout(random.randint(2500, 4000))
+
+        # 登录过程可能弹验证码
+        self._handle_captcha(page)
+
+        if self._first(page, self.sel["input"], timeout=15000) is None:
+            shot = self._shot(page, "deepseek_login_failed")
+            raise DeepSeekWebError(f"账号密码登录后仍无输入框，登录失败（截图：{shot}）")
+        log.info("账号密码登录成功：%s", self.email)
+
+    def ensure_toggles(self, page, want_search: bool = True) -> None:
+        """每次调用都检查并确保「深度思考」「联网搜索」两个开关处于开启状态。"""
+        for name, key, want in (
+            ("深度思考", "deep_thinking", True),
+            ("联网搜索", "web_search", want_search),
+        ):
+            btn = self._first(page, self.sel[key], timeout=6000)
+            if btn is None:
+                msg = f"未找到「{name}」开关（请检查 config.yaml 的 selectors.{key}）"
+                if self.require_toggles and want:
+                    raise DeepSeekWebError(msg)
+                log.warning(msg)
+                continue
+            for attempt in range(1, 3):
+                active = self._is_active(btn)
+                if active == want:
+                    log.info("「%s」已%s（第 %d 次检查）", name, "开启" if want else "关闭", attempt)
+                    break
+                try:
+                    self._human_click(page, btn)
+                    page.wait_for_timeout(random.randint(900, 1500))
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("切换「%s」失败：%s", name, exc)
             else:
-                log.warning("已点击「联网搜索」，但状态未确认，请检查截图/选择器")
-        except Exception as exc:  # noqa: BLE001
-            log.warning("开启联网搜索失败：%s", exc)
+                msg = f"「{name}」开关状态无法确认，当前 active={self._is_active(btn)}"
+                if self.require_toggles and want:
+                    raise DeepSeekWebError(msg)
+                log.warning(msg)
+
+    def _toggle_web_search(self, page) -> None:
+        """兼容旧调用：只检查联网搜索。"""
+        self.ensure_toggles(page, want_search=True)
 
     @staticmethod
     def _is_active(btn) -> bool:
         try:
             cls = (btn.get_attribute("class") or "").lower()
             aria = (btn.get_attribute("aria-pressed") or "").lower()
-            if "active" in cls or "selected" in cls or "checked" in cls or aria == "true":
+            checked = (btn.get_attribute("aria-checked") or "").lower()
+            data_state = (btn.get_attribute("data-state") or "").lower()
+            if any(k in cls for k in ("active", "selected", "checked", "on")):
+                return True
+            if aria == "true" or checked == "true" or data_state in ("on", "checked", "active"):
                 return True
             parent = btn.locator("xpath=..")
             pcls = (parent.get_attribute("class") or "").lower()
@@ -276,10 +408,35 @@ def login_helper() -> None:
         browser.close()
 
 
+def login_auto() -> None:
+    """自动登录：账号密码 + 验证码识别，保存 storage_state。"""
+    from playwright.sync_api import sync_playwright
+
+    cfg = DeepSeekWeb({})
+    if not cfg.email or not cfg.password:
+        raise DeepSeekWebError("请先设置环境变量 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD")
+    headless = os.environ.get("DEEPSEEK_HEADLESS", "").lower() in ("1", "true", "yes")
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=headless, args=LAUNCH_ARGS)
+        ctx = browser.new_context(locale="zh-CN", viewport={"width": 1440, "height": 900})
+        ctx.add_init_script(STEALTH_JS)
+        page = ctx.new_page()
+        page.goto(HOME, timeout=90000)
+        page.wait_for_timeout(2000)
+        cfg._handle_captcha(page)
+        cfg._login_with_password(page)
+        cfg.ensure_toggles(page, want_search=True)
+        ctx.storage_state(path=cfg.state_file)
+        browser.close()
+    print(f"自动登录成功，登录态已保存到 {cfg.state_file}")
+
+
 if __name__ == "__main__":
     import sys
 
     if "--login" in sys.argv:
         login_helper()
+    elif "--login-auto" in sys.argv:
+        login_auto()
     else:
-        print("用法：python -m src.deepseek_web --login")
+        print("用法：python -m src.deepseek_web --login | --login-auto")

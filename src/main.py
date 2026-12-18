@@ -90,7 +90,11 @@ def main() -> int:
         "api_key": env.get("LLM_API_KEY", ""),
         "base_url": env.get("LLM_BASE_URL") or "https://developer.amd.com.cn/radeon/api/v1",
         "models": cfg.get("llm", {}).get("models") or ["DeepSeek-V4.1-Flash", "Hy4-flash"],
-        "deepseek_web": cfg.get("deepseek_web", {}),
+        "deepseek_web": {
+            **(cfg.get("deepseek_web", {}) or {}),
+            "email": env.get("DEEPSEEK_EMAIL", ""),
+            "password": env.get("DEEPSEEK_PASSWORD", ""),
+        },
     }
     providers = llm_cfg.get("providers") or [llm_cfg.get("provider", "api")]
     if "api" in providers and not llm_cfg["api_key"]:

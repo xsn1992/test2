@@ -31,20 +31,33 @@ llm:
 
 # ===== DeepSeek 网页版（provider: deepseek_web 时生效）=====
 deepseek_web:
-  state_file: deepseek_state.json   # 登录态文件，由 --login 生成
+  state_file: deepseek_state.json   # 登录态文件，由 --login 或 --login-auto 生成
   headless: true                    # 服务器/CI 必须 true
   timeout: 240                      # 等待回答的最长秒数（配合 workflow 总超时，别设太大）
   web_search: true                  # 是否开启网页版自带的「联网搜索」
+  require_toggles: true             # 每次运行强制检查「深度思考」「联网搜索」开关
+  # 账号密码自动登录：凭据走环境变量 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD，不写进仓库
   screenshot_dir: output
+  captcha:
+    enabled: true                   # 点选验证码自动识别（视觉模型）
+    model: Qwen4-35B-A3B            # 视觉模型（AMD 网关可用；识别失败会重试换刷新）
+    retries: 3
+    timeout: 90
+    max_attempts: 5
   # 选择器可按需覆盖（DOM 变了改这里，不用改代码）
   selectors:
     input: ["textarea", "div[contenteditable='true']"]
     send: ["div[role='button'][aria-label*='发送']", "button[type='submit']"]
-    web_search: ["text=联网搜索"]
+    deep_thinking: ["text=深度思考", "text=深度思考(R1)", "text=深度思考（R1）"]
+    web_search: ["text=联网搜索", "text=智能搜索", "text=搜索"]
     stop: ["text=停止生成", "text=停止回答"]
     answer: ["div.ds-markdown", ".ds-markdown"]
     new_chat: ["text=开启新对话", "text=新建对话"]
     login: ["text=登录"]
+    login_email_tab: ["text=邮箱登录", "text=密码登录", "text=邮箱/密码"]
+    login_email: ["input[type='email']", "input[placeholder*='邮箱']"]
+    login_password: ["input[type='password']"]
+    login_submit: ["button[type='submit']", "text=登录", "text=登 录"]
 
 video:
   width: 1080

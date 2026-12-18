@@ -86,6 +86,8 @@ jobs:
           WECHAT_WEBHOOK: ${{ secrets.WECHAT_WEBHOOK }}
           WECHAT_KEY: ${{ secrets.WECHAT_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEEPSEEK_EMAIL: ${{ secrets.DEEPSEEK_EMAIL }}
+          DEEPSEEK_PASSWORD: ${{ secrets.DEEPSEEK_PASSWORD }}
           INPUT_SLOT: ${{ github.event.inputs.slot }}
           INPUT_MODE: ${{ github.event.inputs.mode }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
