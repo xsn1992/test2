@@ -158,15 +158,43 @@ class DeepSeekWeb:
 
     @staticmethod
     def _human_type(loc, text: str) -> None:
-        """逐字输入 + 随机间隔，模拟真人敲键盘。"""
+        """整段输入：真人处理上千字长提示词通常是一次性粘贴（Ctrl+V），不是逐字敲。
+
+        逐字 press_sequentially + sleep 会让 1400 字耗时 140+ 秒（实测），
+        是「手动 2 分钟 vs 自动 6 分钟」的主要差距来源。这里改成 fill 一次性
+        填入（触发 input 事件，DeepSeek 能识别），前后加轻微拟人停顿即可。
+        """
         try:
             loc.click()
-            for ch in text:
-                loc.press_sequentially(ch, delay=0)
-                time.sleep(random.uniform(0.03, 0.11))
+            # 先清空，再整段填入；fill 会派发 input 事件，React 受控组件可正常响应
+            loc.fill("")
+            page = loc.page
+            # 模拟真人粘贴：写入剪贴板后 Ctrl+V（可选，失败就退回 fill）
+            pasted = False
+            try:
+                page.evaluate(
+                    "t => navigator.clipboard.writeText(t).catch(()=>{})", text
+                )
+                loc.press("ControlOrMeta+V")
+                pasted = True
+            except Exception:  # noqa: BLE001
+                pass
+            if not pasted:
+                loc.fill(text)
+            # 确认内容真的进去了，没有则强制 fill
+            DeepSeekWeb._pause(300, 700)
+            try:
+                cur = loc.inner_text() or loc.input_value()
+                if len(cur or "") < len(text) * 0.5:
+                    loc.fill(text)
+            except Exception:  # noqa: BLE001
+                loc.fill(text)
         except Exception:  # noqa: BLE001
-            loc.fill(text)
-        DeepSeekWeb._pause(200, 600)
+            try:
+                loc.fill(text)
+            except Exception:  # noqa: BLE001
+                pass
+        DeepSeekWeb._pause(200, 500)
 
     def _first_button(self, page, names: list[str], timeout: int = 3000, index: int = -1):
         """按按钮角色+名称定位，避免点到同名文本节点；默认取最后一个（通常是表单按钮）。"""
@@ -280,14 +308,8 @@ class DeepSeekWeb:
             self._human_type(box, prompt)
             page.wait_for_timeout(random.randint(500, 1000))
 
-            # 发送
-            btn = self._first(page, self.sel["send"], timeout=5000)
-            if btn is not None:
-                self._human_click(page, btn)
-            else:
-                box.press("Enter")
-                self._pause(100, 300)
-
+            # 发送（带失败重试：机房 IP 下 DeepSeek 偶发「消息未能发送，请稍后重试」）
+            self._submit_with_retry(page, box, prompt)
             log.info("已提交，等待回答（最长 %ss）…", self.timeout)
             text = self._wait_answer(page)
 
@@ -688,6 +710,48 @@ class DeepSeekWeb:
             return any(k in pcls for k in ("active", "selected", "checked"))
         except Exception:  # noqa: BLE001
             return False
+
+    def _send_failed(self, page) -> bool:
+        """检测 DeepSeek 是否提示「消息未能发送，请稍后重试」。"""
+        try:
+            body = page.locator("body").inner_text(timeout=2500)
+        except Exception:  # noqa: BLE001
+            return False
+        return any(
+            kw in body
+            for kw in ("消息未能发送", "发送失败", "请稍后重试", "发送出错", "重试")
+        )
+
+    def _submit_with_retry(self, page, box, prompt: str) -> None:
+        """发送 prompt，检测到「消息未能发送」就清空重发，最多 3 次。
+
+        机房 IP + 长消息时 DeepSeek 偶发发送失败（实测 run 50309274180），
+        单次发送后干等 300s 是纯浪费；这里主动检测并重试。
+        """
+        for attempt in range(1, 4):
+            btn = self._first(page, self.sel["send"], timeout=4000)
+            if btn is not None:
+                self._human_click(page, btn)
+            else:
+                box.press("Enter")
+            page.wait_for_timeout(2500)
+
+            if not self._send_failed(page):
+                log.info("消息发送成功（第 %d 次）", attempt)
+                return
+
+            log.warning("消息未能发送（第 %d/3 次），重试…", attempt)
+            page.wait_for_timeout(1500 * attempt)
+            # 清空输入框，重新填入（fill 快速）
+            try:
+                box.fill("")
+                box.fill(prompt)
+                page.wait_for_timeout(400)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("重试时重新填入失败：%s", exc)
+        # 3 次都失败，抛错让上层回退 api
+        shot = self._shot(page, "deepseek_send_failed")
+        raise DeepSeekWebError(f"消息连续 3 次未能发送（截图：{shot}）")
 
     def _wait_answer(self, page) -> str:
         """流式输出完成判定：以「停止生成」按钮消失为准，辅以文本长度不再增长。
