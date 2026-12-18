@@ -111,20 +111,28 @@ class DeepSeekWeb:
 
     @staticmethod
     def _human_click(page, loc) -> None:
-        """先把鼠标移动到目标附近再点，避免瞬移到元素中心。"""
+        """真人操作：先滚动到可见区域，再移动鼠标到目标附近点击。"""
         try:
+            loc.scroll_into_view_if_needed(timeout=3000)
             box = loc.bounding_box()
+            vp = page.viewport_size or {"width": 1440, "height": 900}
             if box:
                 x = box["x"] + box["width"] * random.uniform(0.25, 0.75)
                 y = box["y"] + box["height"] * random.uniform(0.25, 0.75)
+                x = max(2, min(vp["width"] - 2, x))
+                y = max(2, min(vp["height"] - 2, y))
                 page.mouse.move(x - random.randint(20, 80), y - random.randint(10, 40), steps=8)
                 page.mouse.move(x, y, steps=12)
                 page.wait_for_timeout(random.randint(60, 180))
                 page.mouse.click(x, y)
             else:
-                loc.click()
-        except Exception:  # noqa: BLE001
-            loc.click()
+                loc.click(timeout=5000)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("真人点击失败，改用直接点击：%s", exc)
+            try:
+                loc.click(force=True, timeout=5000)
+            except Exception:  # noqa: BLE001
+                pass
         DeepSeekWeb._pause(120, 400)
 
     @staticmethod
@@ -366,6 +374,15 @@ class DeepSeekWeb:
         if not self.email or not self.password:
             raise DeepSeekWebError("缺少 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD，无法自动登录")
 
+        # 记录登录接口返回，确认按钮是否真的提交了请求
+        auth_events: list[str] = []
+
+        def _on_response(resp):
+            u = resp.url
+            if any(k in u for k in ("/login", "sign_in", "auth", "captcha", "verify")):
+                auth_events.append(f"{resp.status} {u.split('?')[0]}")
+
+        page.on("response", _on_response)
         self._accept_cookies(page)
 
         btn = self._first_button(page, ["登录", "Log in"], timeout=8000, index=-1)
@@ -412,6 +429,8 @@ class DeepSeekWeb:
         # 多种成功信号：输入框出现 或 登录按钮消失 且 URL 不再是 sign_in
         box = self._first(page, self.sel["input"], timeout=15000)
         if box is None:
+            if auth_events:
+                log.warning("登录相关接口：%s", auth_events[-10:])
             diag = self._diagnose(page, "deepseek_login_failed")
             raise DeepSeekWebError(f"账号密码登录后仍无输入框，登录失败。{diag[:900]}")
         log.info("账号密码登录成功：%s", self.email)
