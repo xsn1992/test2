@@ -259,8 +259,181 @@ def _human_drag(page, x1, y1, x2, y2):
     page.mouse.up()
 
 
+def _hcaptcha_visible_box(page):
+    """找 hCaptcha challenge 对应的、位于视口内的可见 iframe box。
+
+    hCaptcha 有多个 iframe（checkbox-invisible / challenge），有的 box 是 -9999（隐藏）。
+    这里只接受在视口内、尺寸合理的 challenge iframe。
+    """
+    vp = page.viewport_size or {"width": 1440, "height": 900}
+    best = None
+    try:
+        n = page.locator("iframe").count()
+    except Exception:  # noqa: BLE001
+        n = 0
+    for i in range(n):
+        try:
+            el = page.locator("iframe").nth(i)
+            src = el.get_attribute("src") or ""
+            if HCAPTCHA_HOST not in src or "frame=challenge" not in src:
+                continue
+            b = el.bounding_box()
+            if not b:
+                continue
+            # 必须在视口内且够大
+            if b["x"] < 0 or b["y"] < 0 or b["x"] > vp["width"] or b["y"] > vp["height"]:
+                continue
+            if b["width"] < 200 or b["height"] < 200:
+                continue
+            best = b
+        except Exception:  # noqa: BLE001
+            continue
+    return best
+
+
+def _solve_drag_shape(pil_img, cfg: dict, off_x: int, off_y: int, outdir: Path, attempt: int):
+    """拖拽匹配题专用：图像处理提取拼块+轮廓 → 做对比图 → 视觉模型选编号 → 返回起止绝对坐标。
+
+    比让模型在整图里数六边形可靠得多（实测对比图投票 8/8 一致）。
+    返回 (x1,y1,x2,y2) 绝对坐标，失败返回 None。
+    """
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    arr = np.array(pil_img.convert("RGB")).astype(int)
+    R, G, B = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    H, W = arr.shape[:2]
+
+    # 1) 提取左侧实心拼块：青/绿实心块，限定左半区 + 排除顶部标题横幅(y<28%)和底部UI(y>75%)
+    piece_mask = (G > R + 12) & (B > R + 8) & (G > 100) & (B > 100)
+    # 拼块在左侧灰色区（约 x:12%~30%），右侧彩色背景也有青色，必须严格排除
+    piece_mask[:, int(W * 0.32):] = False
+    piece_mask[:int(H * 0.22), :] = False
+    piece_mask[int(H * 0.60):, :] = False
+    ys, xs = np.where(piece_mask)
+    if len(xs) < 30:
+        return None
+    # 用 5~95 百分位剔除离群干扰像素（否则 bbox 被少量杂点撑大，中心偏移）
+    xs = xs[(xs >= np.percentile(xs, 3)) & (xs <= np.percentile(xs, 97))]
+    ys = ys[(ys >= np.percentile(ys, 3)) & (ys <= np.percentile(ys, 97))]
+    px0, px1 = max(0, int(xs.min()) - 4), min(W, int(xs.max()) + 5)
+    py0, py1 = max(0, int(ys.min()) - 4), min(H, int(ys.max()) + 5)
+    piece_center = (int((px0 + px1) / 2), int((py0 + py1) / 2))
+    piece = arr[py0:py1, px0:px1]
+
+    # 2) 提取右侧白色轮廓：高亮且三通道接近，排除顶部横幅/底部UI，限定右半区
+    bright = (R > 140) & (G > 140) & (B > 140) & (abs(R - G) < 45) & (abs(G - B) < 50)
+    bright[:, :int(W * 0.42)] = False
+    bright[:int(H * 0.22), :] = False
+    bright[int(H * 0.75):, :] = False
+    visited = np.zeros_like(bright)
+    comps = []
+    step = 2
+    for y in range(0, H, step):
+        for x in range(int(W * 0.42), W, step):
+            if not bright[y, x] or visited[y, x]:
+                continue
+            from collections import deque
+
+            q = deque([(y, x)])
+            visited[y, x] = True
+            pts = []
+            while q:
+                cy, cx = q.popleft()
+                pts.append((cy, cx))
+                for dy in (-2, 0, 2):
+                    for dx in (-2, 0, 2):
+                        ny, nx = cy + dy, cx + dx
+                        if 0 <= ny < H and 0 <= nx < W and bright[ny, nx] and not visited[ny, nx]:
+                            visited[ny, nx] = True
+                            q.append((ny, nx))
+            if len(pts) < 80:
+                continue
+            cys = [p[0] for p in pts]
+            cxs = [p[1] for p in pts]
+            bw, bh = max(cxs) - min(cxs), max(cys) - min(cys)
+            comps.append({
+                "cx": int(np.mean(cxs)), "cy": int(np.mean(cys)),
+                "x0": min(cxs), "x1": max(cxs), "y0": min(cys), "y1": max(cys), "n": len(pts),
+                "bw": bw, "bh": bh,
+            })
+    # 过滤背景大块（轮廓约几十~百像素宽，背景连通域会大到几百上千）和细碎噪点
+    comps = [c for c in comps if 15 <= c["bw"] <= 180 and 15 <= c["bh"] <= 180]
+    comps.sort(key=lambda c: c["n"], reverse=True)
+    comps = comps[:5]
+    if len(comps) < 2:
+        return None
+
+    # 3) 做对比图：拼块放大 + 编号轮廓放大
+    cell = 100
+    canvas = Image.new("RGB", (200 + len(comps) * cell, 210), "white")
+    d = ImageDraw.Draw(canvas)
+    pimg = Image.fromarray(piece.astype("uint8")).resize((180, 180), Image.LANCZOS)
+    canvas.paste(pimg, (5, 25))
+    d.text((70, 5), "PIECE", fill="black")
+    for i, c in enumerate(comps):
+        pad = 8
+        sub = arr[max(0, c["y0"] - pad):c["y1"] + pad + 1, max(0, c["x0"] - pad):c["x1"] + pad + 1]
+        subimg = Image.fromarray(sub.astype("uint8")).resize((90, 90), Image.LANCZOS)
+        x = 200 + i * cell
+        canvas.paste(subimg, (x, 25))
+        d.text((x + 40, 5), str(i + 1), fill="red")
+    cmp_path = outdir / f"shape_match_{int(time.time())}_{attempt}.png"
+    canvas.save(str(cmp_path))
+
+    # 4) 视觉模型多选编号（8 次投票取众数）
+    b64 = base64.b64encode(cmp_path.read_bytes()).decode()
+    api_key = cfg.get("api_key", "")
+    base_url = (cfg.get("base_url") or "https://developer.amd.com.cn/radeon/api/v1").rstrip("/")
+    model = cfg.get("model") or "DeepSeek-V4.1-Flash"
+    prompt = (
+        "图中左边 PIECE 是一个由多个六边形拼成的实心图案，右边编号 1..%d 是若干六边形轮廓。"
+        "请严格对比六边形的排列形状（哪些六边形相邻、整体轮廓走向），"
+        "找出哪个编号的轮廓与 PIECE 形状完全一致（忽略颜色和旋转）。"
+        "只回答一个数字，不要解释。" % len(comps)
+    )
+
+    def vote(_):
+        try:
+            r = requests.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                    ]}],
+                    "temperature": 0, "max_tokens": 20,
+                },
+                timeout=int(cfg.get("timeout", 90)),
+            )
+            m = re.search(r"[1-9]", r.json()["choices"][0]["message"]["content"])
+            return int(m.group(0)) if m else None
+        except Exception as exc:  # noqa: BLE001
+            log.warning("形状匹配投票失败：%s", exc)
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        votes = [v for v in ex.map(vote, range(8)) if v]
+    if not votes:
+        return None
+    from collections import Counter
+
+    pick = Counter(votes).most_common(1)[0][0]
+    if pick > len(comps):
+        return None
+    target = comps[pick - 1]
+    log.info("拖拽形状匹配：投票=%s 选中编号%d 轮廓中心(裁图)=%d,%d",
+             votes, pick, target["cx"], target["cy"])
+    # 拼块中心、目标轮廓中心 → 加裁剪偏移 → 页面绝对坐标
+    x1, y1 = piece_center[0] + off_x, piece_center[1] + off_y
+    x2, y2 = target["cx"] + off_x, target["cy"] + off_y
+    return x1, y1, x2, y2
+
+
 def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
-    """解决 hCaptcha：整页截图 → 视觉读题+定位 → 真人点击/拖拽 → 直到通过。"""
+    """解决 hCaptcha：整页截图→裁剪题目窗口→视觉读题定位→真人点击/拖拽→直到通过。"""
     outdir = Path(screenshot_dir)
     outdir.mkdir(parents=True, exist_ok=True)
     max_attempts = int(cfg.get("max_attempts", 5))
@@ -270,40 +443,78 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
             log.info("hCaptcha 已消失，视为通过")
             return True
 
+        # 等题目 iframe 真正渲染出来（有时 frame 存在但画面还没出现）
+        hbox = None
+        for _ in range(10):
+            hbox = _hcaptcha_visible_box(page)
+            if hbox:
+                break
+            page.wait_for_timeout(800)
+        if not hbox:
+            log.warning("未找到可见的 hCaptcha 题目窗口（%d/%d），等待后重试", attempt, max_attempts)
+            page.wait_for_timeout(1500)
+            continue
+
         W = page.viewport_size["width"] if page.viewport_size else 1440
         H = page.viewport_size["height"] if page.viewport_size else 900
-        shot = outdir / f"hcaptcha_{int(time.time())}_{attempt}.png"
+        full_shot = outdir / f"hcaptcha_full_{int(time.time())}_{attempt}.png"
         try:
-            page.screenshot(path=str(shot))
+            page.screenshot(path=str(full_shot))
         except Exception as exc:  # noqa: BLE001
             raise CaptchaError(f"截图失败：{exc}")
+
+        # 从整页截图裁剪出题目窗口（比整页小图定位更准），四周留一点余量
+        from PIL import Image
+
+        pad = 10
+        cx0 = max(0, int(hbox["x"]) - pad)
+        cy0 = max(0, int(hbox["y"]) - pad)
+        cx1 = min(W, int(hbox["x"] + hbox["width"]) + pad)
+        cy1 = min(H, int(hbox["y"] + hbox["height"]) + pad)
+        crop = Image.open(full_shot).crop((cx0, cy0, cx1, cy1))
+        shot = outdir / f"hcaptcha_{int(time.time())}_{attempt}.png"
+        crop.save(str(shot))
         img = shot.read_bytes()
+        iw, ih = crop.size
+        off_x, off_y = cx0, cy0
+        log.info("hCaptcha 题目窗口 box=%s，裁剪=%dx%d 偏移=(%d,%d)", hbox, iw, ih, off_x, off_y)
 
         prompt = (
-            f"这是浏览器整页截图，尺寸 {W}x{H}，画面中间有 hCaptcha 验证码窗口。"
-            "请严格读出验证码顶部横幅的中文题目，判断是下面哪种题型，并返回对应格式：\n"
-            "A 拖拽匹配——题目含「拖动」「匹配轮廓」：左侧有绿色实心拼块，右侧多个白色轮廓，"
-            "把拼块拖到形状完全一致的轮廓。返回 {\"type\":\"drag\",\"x1\":起点x,\"y1\":起点y,\"x2\":终点x,\"y2\":终点y}\n"
-            "B 找不同——题目含「与所在行其他对象不同」：4×4网格里只有一个与同行其他3个不同。"
-            "返回 {\"type\":\"click\",\"x\":该格中心x,\"y\":该格中心y}\n"
-            "C 多选图片——题目含「点击所有」「请选择包含X的」：网格里所有符合描述的图片都点。"
-            "返回 {\"type\":\"clicks\",\"points\":[[x,y],[x,y],...]}\n"
-            "D 单点目标——题目含「点击」「位置」且只找一个物体：返回 {\"type\":\"click\",\"x\":x,\"y\":y}\n"
-            f"所有坐标是相对整张 {W}x{H} 截图的像素值。只返回对应格式的 JSON，不要任何解释文字。"
+            f"这是 hCaptcha 验证码窗口的截图，尺寸 {iw}x{ih}。"
+            "请严格读出顶部横幅的中文题目，判断题型返回对应格式：\n"
+            "A 拖拽匹配「拖动」「匹配轮廓」：左侧有浅色实心拼块，右侧多个轮廓，"
+            "把拼块拖到形状完全一致的那个轮廓。"
+            "返回 {\"type\":\"drag\",\"x1\":起点x,\"y1\":起点y,\"x2\":终点x,\"y2\":终点y}\n"
+            "B 找不同「与所在行其他对象不同」：4×4网格里唯一不同项，"
+            "返回 {\"type\":\"click\",\"x\":x,\"y\":y}\n"
+            "C 多选图片「点击所有」「包含X」：返回 {\"type\":\"clicks\",\"points\":[[x,y],...]}\n"
+            "D 单点目标：返回 {\"type\":\"click\",\"x\":x,\"y\":y}\n"
+            f"所有坐标是相对这张 {iw}x{ih} 截图的像素值。只返回 JSON，不要解释。"
         )
         action = _vision_action(img, prompt, cfg)
         if action is None:
             log.warning("hCaptcha 未识别到操作（%d/%d），换题重试", attempt, max_attempts)
         elif action["type"] == "drag":
-            log.info("hCaptcha 拖拽 (%.0f,%.0f)->(%.0f,%.0f)",
-                     action["x1"], action["y1"], action["x2"], action["y2"])
-            _human_drag(page, action["x1"], action["y1"], action["x2"], action["y2"])
+            # 优先用「形状对比图匹配」精确定位终点（实测比整图数六边形可靠得多）
+            drag_pts = None
+            try:
+                drag_pts = _solve_drag_shape(crop, cfg, off_x, off_y, outdir, attempt)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("形状匹配法失败，回退视觉直接定位：%s", exc)
+            if drag_pts is None:
+                drag_pts = (
+                    action["x1"] + off_x, action["y1"] + off_y,
+                    action["x2"] + off_x, action["y2"] + off_y,
+                )
+            x1, y1, x2, y2 = drag_pts
+            log.info("hCaptcha 拖拽 (%.0f,%.0f)->(%.0f,%.0f)", x1, y1, x2, y2)
+            _human_drag(page, x1, y1, x2, y2)
         elif action["type"] == "clicks":
-            log.info("hCaptcha 多点 %s", action["points"])
-            for px, py in action["points"]:
+            abs_pts = [(px + off_x, py + off_y) for px, py in action["points"]]
+            log.info("hCaptcha 多点 %s", abs_pts)
+            for px, py in abs_pts:
                 page.mouse.click(px, py)
                 page.wait_for_timeout(random.randint(150, 350))
-            # 多选类通常有「验证/检查/提交」按钮
             submit = _first(page, ["text=验证", "text=检查", "text=确认", "text=提交"], timeout=1500)
             if submit is not None:
                 try:
@@ -311,8 +522,9 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
                 except Exception:  # noqa: BLE001
                     pass
         else:  # click
-            log.info("hCaptcha 点击 (%.0f,%.0f)", action["x"], action["y"])
-            page.mouse.click(action["x"], action["y"])
+            cx, cy = action["x"] + off_x, action["y"] + off_y
+            log.info("hCaptcha 点击 (%.0f,%.0f)", cx, cy)
+            page.mouse.click(cx, cy)
 
         page.wait_for_timeout(2000)
         if find_hcaptcha_frame(page) is None:
