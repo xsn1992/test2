@@ -130,6 +130,17 @@ class DeepSeekWeb:
                 browser.close()
                 raise DeepSeekWebError(f"登录态失效，请重新执行 --login（截图：{shot}）")
 
+            # 风控/验证码检查（触发时人工过，同时算登录失败告警）
+            risk = self._first(
+                page,
+                ["text=请完成安全验证", "text=人机验证", "text=Verify you are human", "text=请完成验证"],
+                timeout=1500,
+            )
+            if risk is not None:
+                shot = self._shot(page, "deepseek_captcha")
+                browser.close()
+                raise DeepSeekWebError(f"触发安全验证/验证码，需要人工处理（截图：{shot}）")
+
             # 新对话，避免上下文干扰
             nc = self._first(page, self.sel["new_chat"], timeout=4000)
             if nc:

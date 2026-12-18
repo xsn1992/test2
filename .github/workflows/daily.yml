@@ -26,6 +26,11 @@ on:
 permissions:
   contents: write      # 需要写 release 上传视频
 
+# 同一时段不并行跑（cron 延迟/手动重跑时不会互相覆盖 release 同名文件）
+concurrency:
+  group: market-briefing-${{ github.event.schedule || github.event.inputs.slot || 'manual' }}
+  cancel-in-progress: false
+
 jobs:
   build:
     # 默认用 GitHub 托管 runner（Azure 机房 IP，每次不同，DeepSeek 网页版易风控）。
@@ -55,12 +60,15 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: 安装 Playwright 浏览器
+        # 失败也不中断：deepseek_web 会报错并自动回退 api
+        continue-on-error: true
         run: playwright install --with-deps chromium
 
       - name: 还原 DeepSeek 登录态（provider=deepseek_web 时需要）
         if: env.DEEPSEEK_STATE_B64 != ''
         shell: bash
-        run: echo "$DEEPSEEK_STATE_B64" | base64 -d > deepseek_state.json
+        # 解码失败不中断：删掉坏文件，让 deepseek_web 报「缺少登录态」并触发企业微信告警 + 回退 api
+        run: echo "$DEEPSEEK_STATE_B64" | base64 -d > deepseek_state.json 2>/dev/null || rm -f deepseek_state.json
 
       - name: 运行主流程
         shell: bash
@@ -74,15 +82,27 @@ jobs:
           FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          DINGTALK_KEYWORD: 分析
           WECHAT_WEBHOOK: ${{ secrets.WECHAT_WEBHOOK }}
           WECHAT_KEY: ${{ secrets.WECHAT_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_SLOT: ${{ github.event.inputs.slot }}
           INPUT_MODE: ${{ github.event.inputs.mode }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
+          # 定时触发时按 cron 反推时段，避免 Actions 延迟把 9 点跑成 10 点后被判成 noon
+          SLOT="$INPUT_SLOT"
+          if [ -z "$SLOT" ]; then
+            case "$EVENT_SCHEDULE" in
+              "0 1 * * *")  SLOT="morning" ;;
+              "0 4 * * *")  SLOT="noon" ;;
+              "0 10 * * *") SLOT="evening" ;;
+            esac
+          fi
           EXTRA=""
-          if [ -n "$INPUT_SLOT" ]; then EXTRA="$EXTRA --slot $INPUT_SLOT"; fi
+          if [ -n "$SLOT" ]; then EXTRA="$EXTRA --slot $SLOT"; fi
           if [ -n "$INPUT_MODE" ]; then EXTRA="$EXTRA --mode $INPUT_MODE"; fi
+          echo "slot=$SLOT mode=$INPUT_MODE"
           python -m src.main $EXTRA
 
       - name: 上传产物
@@ -92,3 +112,4 @@ jobs:
           name: video-output
           path: output/
           retention-days: 7
+          overwrite: true

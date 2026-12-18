@@ -44,6 +44,14 @@ AMD 网关，主备模型自动回退，带完整重试退避（见下节）。
 DeepSeek 官方网页版/App **自带免费联网搜索**，但它不是 API。这里用浏览器自动化：
 打开 chat.deepseek.com → 点「开启新对话」→ 点开「联网搜索」→ 输入 → 等流式回答结束 → 取文本。
 
+**登录需要准备什么（`python -m src.deepseek_web --login`）：**
+
+1. 一台**能弹出图形界面浏览器**的电脑（Windows / macOS 桌面，不能是纯命令行服务器）。
+2. 已装好依赖：`pip install playwright && playwright install chromium`（约 150MB 浏览器内核）。
+3. 一个 **DeepSeek 账号**：手机号 + 短信验证码，或微信/扫码登录（网页版支持手机号验证码、密码、微信扫码）。
+4. 人工操作 1 分钟：脚本会打开 `chat.deepseek.com`，你在浏览器里完成登录，回到终端按回车，就会生成 `deepseek_state.json`。
+5. 想放到 Actions 用，再把 `deepseek_state.json` 转 base64 存进仓库 Secret `DEEPSEEK_STATE_B64`。
+
 **首次使用（必须做一次）：**
 
 ```bash
@@ -267,11 +275,15 @@ GitHub Actions 的 cron 用 UTC：`0 1 * * *` / `0 4 * * *` / `0 10 * * *`。
 
 webhook 只能发链接。要直接收到 mp4 附件：open.feishu.cn 创建企业自建应用 → 开通 `im:resource`、`im:message` → 填 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_CHAT_ID`。
 
-### 方式 C：钉钉群机器人
+### 方式 C：钉钉群机器人（企业微信的备用通道）
 
-填 `DINGTALK_WEBHOOK` + `DINGTALK_SECRET`（加签）。钉钉机器人不支持发文件，发的是 markdown + 下载链接。
+填 `DINGTALK_WEBHOOK` + `DINGTALK_SECRET`（加签，可留空）。
+机器人安全设置选「自定义关键词」，关键词填 **分析**（`DINGTALK_KEYWORD`，默认就是「分析」，代码会自动补进标题和正文，不用你手动改文案）。
 
-### 方式 D：企业微信群机器人（推荐，视频 + 文档直接发群）
+**触发规则：** 企业微信是主通道，**只有企业微信没配、或企业微信推送失败（主消息或视频没发出去）时才会发钉钉**，避免重复打扰。
+钉钉机器人不支持发文件，发的是 markdown 摘要 + Release 下载链接。
+
+### 方式 D：企业微信群机器人（主通道，视频 + 文档直接发群）
 
 企业微信群 → 群设置 → 群机器人 → 添加 → 复制 webhook 地址，然后二选一填：
 
@@ -286,7 +298,7 @@ WECHAT_KEY=xxxx
 
 > 企业微信机器人限频 20 条/分钟；本项目一次推送约 4~5 条消息，完全够用。
 
-四个通道可同时配，互不影响；告警（DeepSeek 登录失败等）走同一套通道发文本。
+四个通道可同时配，互不影响；告警（DeepSeek 登录失败等）走同一套通道发文本，同样享受「企信失败 → 钉钉兜底」。
 
 ---
 
@@ -311,7 +323,33 @@ python -m src.main --slot evening --mode trading
 | `WECHAT_WEBHOOK` 或 `WECHAT_KEY` | 企业微信群机器人（推荐） |
 | `FEISHU_WEBHOOK` | 飞书群机器人 |
 | `FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_CHAT_ID` | 飞书自建应用 |
-| `DINGTALK_WEBHOOK` / `DINGTALK_SECRET` | 钉钉机器人 |
+| `DINGTALK_WEBHOOK` / `DINGTALK_SECRET` | 钉钉机器人（备用通道，关键词默认「分析」） |
+
+---
+
+## 自动化容错清单（已加固）
+
+按「哪一步可能挂 → 挂了怎么办」逐项兜底，任何一步出问题都会走企业微信（失败则钉钉）告警：
+
+| 风险点 | 兜底措施 |
+|---|---|
+| DeepSeek 登录态失效 / 缺文件 / 触发验证码 / 找不到输入框 | 判为登录失败 → 企业微信告警「⚠️ DeepSeek 网页版登录失败」→ 自动回退 `api` 继续出片 |
+| DeepSeek 页面改版、超时、额度用尽 | 告警「⚠️ 网页版调用失败（已自动回退）」→ 回退 `api` |
+| 两个 provider 都失败 | 告警「❌ 本期内容生成失败」，退出码 3 |
+| 模型返回畸形 JSON / 缺 sections / 类型不对 | 归一化校验 → 失败追问一次 → 仍不行换下一个 provider |
+| 行情接口挂（东财/腾讯/涨停池） | 逐项 try 兜底成空，字段非数字直接跳过，不让 `:+.2f` 崩掉 |
+| 免费网关限速 / 断流 / 空回复 | 指数退避重试 3 次 + 主备模型回退（`timeout` 120s） |
+| TTS 卡死或失败 | 120s 超时保护，失败降级为无声视频 |
+| ffmpeg 合成失败 | 不用已废弃的 `-vsync`，显式 `libx264`；失败把 stderr 写进日志并告警 |
+| 同一时段重跑，Release 同名文件 422 | 自动删旧 asset 再重传 |
+| Actions cron 延迟，9 点跑成 10 点被判成午间 | 用 `github.event.schedule` 反推时段，强制 `--slot` |
+| 同一时段并发跑互相覆盖 | `concurrency` 分组串行 |
+| Playwright 安装失败 | `continue-on-error`，不阻塞主流程，自动走 `api` |
+| 登录态 base64 解码失败 | 容忍失败并删除坏文件，走告警 + 回退 |
+| 企业微信推送失败 | 自动切钉钉机器人（自动补关键词「分析」） |
+| 合规复检不通过 / 出片异常 / 推送异常 | 各自捕获并告警，不会静默失败 |
+
+> ⚠️ 还有一个 GitHub 自身的坑：**公开仓库 60 天没有任何提交，Actions 定时任务会被自动禁用**。长期跑建议每月手动点一次 re-run 或提交一次小改动。
 
 ---
 

@@ -46,18 +46,39 @@ def upload_to_release(file_path: Path, tag: str) -> str:
                 return ""
 
         upload_url = rel["upload_url"].split("{")[0]
-        with file_path.open("rb") as fh:
-            r = requests.post(
-                upload_url,
-                params={"name": file_path.name},
-                headers={**headers, "Content-Type": "video/mp4"},
-                data=fh,
-                timeout=600,
-            )
-        data = r.json()
+
+        def _upload() -> requests.Response:
+            with file_path.open("rb") as fh:
+                return requests.post(
+                    upload_url,
+                    params={"name": file_path.name},
+                    headers={**headers, "Content-Type": "video/mp4"},
+                    data=fh,
+                    timeout=600,
+                )
+
+        r = _upload()
+
+        # 同名 asset 已存在（重跑同一时段会 422）→ 删掉旧的再传一次
+        if r.status_code == 422:
+            log.warning("release 里已存在同名 asset，删除后重传：%s", file_path.name)
+            try:
+                assets = requests.get(
+                    f"{API}/repos/{repo}/releases/{rel['id']}/assets",
+                    headers=headers,
+                    timeout=30,
+                ).json()
+                for a in assets if isinstance(assets, list) else []:
+                    if a.get("name") == file_path.name:
+                        requests.delete(a["url"], headers=headers, timeout=30)
+                r = _upload()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("清理旧 asset 失败：%s", exc)
+
+        data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
         url = data.get("browser_download_url", "")
         if not url:
-            log.error("上传 asset 失败：%s", data)
+            log.error("上传 asset 失败（HTTP %s）：%s", r.status_code, str(data)[:300])
         return url
     except Exception as exc:  # noqa: BLE001
         log.error("上传 release 异常：%s", exc)

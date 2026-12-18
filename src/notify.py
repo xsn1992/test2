@@ -145,10 +145,18 @@ def _dingtalk_sign(secret: str) -> tuple[str, str]:
     return ts, sign
 
 
-def dingtalk_webhook(url: str, secret: str, title: str, text: str) -> bool:
-    """钉钉自定义机器人：markdown 消息。"""
+def dingtalk_webhook(
+    url: str, secret: str, title: str, text: str, keyword: str = "分析"
+) -> bool:
+    """钉钉自定义机器人：markdown 消息。keyword 为机器人「自定义关键词」安全设置。"""
     if not url:
         return False
+    # 钉钉自定义关键词校验：消息里必须包含关键词，否则报 310000
+    if keyword:
+        if keyword not in title:
+            title = f"【{keyword}】{title}"
+        if keyword not in text:
+            text = f"【{keyword}】{text}"
     if secret:
         ts, sign = _dingtalk_sign(secret)
         sep = "&" if "?" in url else "?"
@@ -340,22 +348,31 @@ def notify_all(
             log.error("飞书应用推送异常：%s", exc)
             results["feishu_app_file"] = False
 
-    # 3) 钉钉 webhook
-    dt_hook = env.get("DINGTALK_WEBHOOK", "")
-    if dt_hook:
-        results["dingtalk_webhook"] = dingtalk_webhook(
-            dt_hook, env.get("DINGTALK_SECRET", ""), title, text
-        )
-
-    # 4) 企业微信群机器人（发摘要 + 视频 + 文档）
-    if _wecom_target(env)[0]:
+    # 3) 企业微信群机器人（主通道：发摘要 + 视频 + 文档）
+    wecom_url = _wecom_target(env)[0]
+    wecom_ok = False
+    if wecom_url:
         try:
-            results.update(
-                wecom_push(env, title, lines, video_path=video_path, video_url=video_url, docs=docs)
-            )
+            wx = wecom_push(env, title, lines, video_path=video_path, video_url=video_url, docs=docs)
+            results.update(wx)
+            # 主消息发出去了才算成功；视频上传失败也视为「推送失败」，触发钉钉兜底
+            wecom_ok = bool(wx.get("wecom_markdown")) and bool(wx.get("wecom_video", True))
         except Exception as exc:  # noqa: BLE001
             log.error("企业微信推送异常：%s", exc)
             results["wecom_error"] = False
+
+    # 4) 钉钉（备用通道：企业微信没配，或企业微信推送失败时才发）
+    dt_hook = env.get("DINGTALK_WEBHOOK", "")
+    if dt_hook and (not wecom_url or not wecom_ok):
+        if wecom_url:
+            log.warning("企业微信推送失败，切到备用通道钉钉")
+        results["dingtalk_webhook"] = dingtalk_webhook(
+            dt_hook,
+            env.get("DINGTALK_SECRET", ""),
+            title,
+            text,
+            env.get("DINGTALK_KEYWORD") or "分析",
+        )
 
     if not results:
         log.warning("没有配置任何推送通道（飞书/钉钉/企业微信），跳过推送")

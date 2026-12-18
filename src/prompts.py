@@ -94,6 +94,13 @@ SLOT_FOCUS_WEEKEND = {
 }
 
 
+def _num(v) -> float | None:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def _format_market(data: dict | None) -> str:
     if not data:
         return ""
@@ -103,9 +110,14 @@ def _format_market(data: dict | None) -> str:
     if idx:
         lines.append("【指数快照】")
         for i in idx:
-            amt = i.get("amount")
-            amt_s = f"，成交额约 {amt / 1e8:.0f} 亿" if isinstance(amt, (int, float)) else ""
-            lines.append(f"- {i['name']} {i['close']}（{i['pct']:+.2f}%）{amt_s}")
+            pct = _num(i.get("pct"))
+            close = _num(i.get("close"))
+            if pct is None:
+                continue
+            amt = _num(i.get("amount"))
+            amt_s = f"，成交额约 {amt / 1e8:.0f} 亿" if amt else ""
+            close_s = f" {close:g}" if close is not None else ""
+            lines.append(f"- {i.get('name', '')}{close_s}（{pct:+.2f}%）{amt_s}")
 
     lim = data.get("limits") or {}
     if lim:
@@ -121,9 +133,17 @@ def _format_market(data: dict | None) -> str:
         lines.append("")
         lines.append("【板块】")
         if up:
-            lines.append("- 领涨：" + "、".join(f"{x['name']}{x['pct']:+.2f}%" for x in up))
+            lines.append(
+                "- 领涨：" + "、".join(
+                    f"{x.get('name', '')}{_num(x.get('pct')) or 0:+.2f}%" for x in up
+                )
+            )
         if down:
-            lines.append("- 领跌：" + "、".join(f"{x['name']}{x['pct']:+.2f}%" for x in down))
+            lines.append(
+                "- 领跌：" + "、".join(
+                    f"{x.get('name', '')}{_num(x.get('pct')) or 0:+.2f}%" for x in down
+                )
+            )
 
     return "\n".join(lines)
 

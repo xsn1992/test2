@@ -18,8 +18,8 @@ llm:
   max_tokens: 3000
 
   # ---- 免费网关的重试与等待策略 ----
-  timeout: 180          # 单次请求超时（秒）
-  max_retries: 4        # 每个模型最多重试几次（含首次）
+  timeout: 120          # 单次请求超时（秒）
+  max_retries: 3        # 每个模型最多重试几次（含首次）
   base_wait: 3          # 首次退避秒数，之后指数增长
   max_wait: 60          # 单次等待上限
 
@@ -33,7 +33,7 @@ llm:
 deepseek_web:
   state_file: deepseek_state.json   # 登录态文件，由 --login 生成
   headless: true                    # 服务器/CI 必须 true
-  timeout: 300                      # 等待回答的最长秒数
+  timeout: 240                      # 等待回答的最长秒数（配合 workflow 总超时，别设太大）
   web_search: true                  # 是否开启网页版自带的「联网搜索」
   screenshot_dir: output
   # 选择器可按需覆盖（DOM 变了改这里，不用改代码）

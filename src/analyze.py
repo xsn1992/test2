@@ -80,6 +80,40 @@ def is_login_failure(exc: BaseException) -> bool:
     return any(k.lower() in msg for k in LOGIN_FAIL_HINTS)
 
 
+def _normalize(obj: dict) -> dict:
+    """把模型返回的 JSON 规整成固定结构，避免缺字段/类型不对把渲染层搞崩。"""
+    if not isinstance(obj, dict):
+        raise ValueError("顶层不是 JSON 对象")
+    headline = str(obj.get("headline") or "").strip()
+    cover = str(obj.get("cover_title") or headline or "").strip()
+
+    hl = obj.get("highlights") or []
+    if isinstance(hl, str):
+        hl = [hl]
+    highlights = [str(x).strip() for x in hl if str(x).strip()][:3]
+
+    sections: list[dict] = []
+    raw_sections = obj.get("sections") or []
+    if isinstance(raw_sections, list):
+        for s in raw_sections:
+            if not isinstance(s, dict):
+                continue
+            title = str(s.get("title") or "").strip()
+            content = str(s.get("content") or "").strip()
+            if content:
+                sections.append({"title": title or "复盘", "content": content})
+    if not sections:
+        raise ValueError("sections 为空或格式不对")
+
+    return {
+        "headline": headline or "今日市场复盘",
+        "cover_title": cover or "市场复盘",
+        "highlights": highlights,
+        "sections": sections,
+        "disclaimer": str(obj.get("disclaimer") or "").strip(),
+    }
+
+
 def _run_one(provider: str, cfg: dict, messages: list[dict]) -> dict:
     ask = _ask_web if provider == "deepseek_web" else _ask_api
 
@@ -88,19 +122,24 @@ def _run_one(provider: str, cfg: dict, messages: list[dict]) -> dict:
     for attempt in range(1, 3):  # JSON 解析失败最多再来一次
         content = ask(cfg, msgs)
         try:
-            return _extract_json(content)
+            return _normalize(_extract_json(content))
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-            log.warning("[%s] 第 %d 次 JSON 解析失败：%s", provider, attempt, exc)
+            log.warning("[%s] 第 %d 次 JSON 解析/校验失败：%s", provider, attempt, exc)
             if attempt == 1:
                 msgs = messages + [
                     {"role": "assistant", "content": content},
                     {
                         "role": "user",
-                        "content": "你刚才的输出不是合法 JSON。请只输出一个 JSON 对象，不要任何解释文字，不要 markdown 代码块。",
+                        "content": (
+                            "你刚才的输出不是合法 JSON，或缺少 sections。"
+                            "请只输出一个 JSON 对象，必须包含 headline、cover_title、"
+                            "highlights（3 条）、sections（4-5 段，每段有 title 和 content）、disclaimer，"
+                            "不要任何解释文字，不要 markdown 代码块。"
+                        ),
                     },
                 ]
-    raise LLMError(f"[{provider}] JSON 解析两次均失败：{last_exc}")
+    raise LLMError(f"[{provider}] JSON 解析/校验两次均失败：{last_exc}")
 
 
 def analyze(

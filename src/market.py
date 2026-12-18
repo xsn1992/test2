@@ -35,26 +35,43 @@ def _get(url: str, tries: int = 3, timeout: int = 20):
     return None
 
 
+def _f(v) -> float | None:
+    """把接口返回的 "-" / None / 字符串 安全转成 float，转不了返回 None。"""
+    try:
+        if v is None or v == "-" or v == "":
+            return None
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def fetch_indices() -> list[dict]:
     secids = ",".join(s for s, _ in INDICES)
     url = (
         "https://push2.eastmoney.com/api/qt/ulist.np/get"
         f"?fltt=2&secids={secids}&fields=f2,f3,f4,f6,f12,f14"
     )
-    d = _get(url)
-    if d and d.get("data"):
-        out = []
-        for x in d["data"].get("diff", []):
-            out.append(
-                {
-                    "name": x.get("f14"),
-                    "close": x.get("f2"),
-                    "pct": x.get("f3"),
-                    "amount": x.get("f6"),
-                }
-            )
-        if out:
-            return out
+    try:
+        d = _get(url)
+        if d and d.get("data"):
+            out = []
+            for x in d["data"].get("diff", []):
+                pct = _f(x.get("f3"))
+                close = _f(x.get("f2"))
+                if pct is None or close is None:
+                    continue  # 停牌/字段异常的直接跳过，避免后面格式化炸掉
+                out.append(
+                    {
+                        "name": x.get("f14") or "",
+                        "close": close,
+                        "pct": pct,
+                        "amount": _f(x.get("f6")),
+                    }
+                )
+            if out:
+                return out
+    except Exception as exc:  # noqa: BLE001
+        log.warning("东财指数接口异常：%s", exc)
     log.warning("东财指数接口不可用，切换到腾讯行情")
     return _fetch_indices_tencent()
 
@@ -104,12 +121,23 @@ def fetch_boards(top: int = 5) -> dict:
         f"?pn=1&np=1&ut={UT}&fltt=2&invt=2&fid=f3&fs=m:90+t:2&fields=f3,f14"
     )
     up, down = [], []
-    d = _get(f"{base}&po=1&pz={top}")
-    if d and d.get("data"):
-        up = [{"name": x["f14"], "pct": x["f3"]} for x in d["data"].get("diff", [])]
-    d = _get(f"{base}&po=0&pz={top}")
-    if d and d.get("data"):
-        down = [{"name": x["f14"], "pct": x["f3"]} for x in d["data"].get("diff", [])]
+
+    def _parse(d) -> list[dict]:
+        out = []
+        if d and d.get("data"):
+            for x in d["data"].get("diff", []):
+                pct = _f(x.get("f3"))
+                name = x.get("f14")
+                if pct is None or not name:
+                    continue
+                out.append({"name": name, "pct": pct})
+        return out
+
+    try:
+        up = _parse(_get(f"{base}&po=1&pz={top}"))
+        down = _parse(_get(f"{base}&po=0&pz={top}"))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("板块接口异常：%s", exc)
     return {"up": up, "down": down}
 
 
@@ -159,13 +187,24 @@ def fetch_limit_counts(date_str: str) -> dict:
 
 
 def fetch_all(date_str: str | None = None) -> dict:
+    """任何一个子接口挂掉都不能让主流程崩，逐项兜底成空。"""
     date_str = date_str or datetime.now().strftime("%Y-%m-%d")
-    data = {
-        "date": date_str,
-        "indices": fetch_indices(),
-        "boards": fetch_boards(),
-        "limits": fetch_limit_counts(date_str),
-    }
+    try:
+        indices = fetch_indices()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("指数抓取异常：%s", exc)
+        indices = []
+    try:
+        boards = fetch_boards()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("板块抓取异常：%s", exc)
+        boards = {"up": [], "down": []}
+    try:
+        limits = fetch_limit_counts(date_str)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("涨跌停抓取异常：%s", exc)
+        limits = {}
+    data = {"date": date_str, "indices": indices, "boards": boards, "limits": limits}
     if not data["indices"]:
         log.warning("未取到指数数据，可能是非交易日或接口变更")
     return data

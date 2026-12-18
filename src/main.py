@@ -71,9 +71,16 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # ---------- 1) 抓行情（网关不支持联网搜索，必须自己取数） ----------
-    data = fetch_all(date_str)
+    try:
+        data = fetch_all(date_str)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("行情抓取整体异常，降级为无行情快照：%s", exc)
+        data = {}
     if data.get("indices"):
-        log.info("行情快照：%s", [f"{i['name']} {i['pct']:+.2f}%" for i in data["indices"]])
+        log.info(
+            "行情快照：%s",
+            [f"{i.get('name', '')} {float(i.get('pct', 0)):+.2f}%" for i in data["indices"]],
+        )
     else:
         log.warning("未取到行情数据，将让模型做定性描述")
 
@@ -165,6 +172,10 @@ def main() -> int:
         log.warning("合规清洗改动了 %d 处，详见 compliance_report.json", len(changes))
     if not is_clean(clean):
         log.error("清洗后仍有残留风险，终止")
+        _alert(
+            f"❌ 内容合规复检未通过 · {date_str}",
+            [f"时段：{label}", "处理：本期未出片，请查看 compliance_report.json 后手动处理。"],
+        )
         return 2
 
     payload = clean
@@ -189,42 +200,52 @@ def main() -> int:
         brief_lines += ["---", "", payload["disclaimer"], ""]
     (out_dir / "brief.md").write_text("\n".join(brief_lines), encoding="utf-8")
 
-    # ---------- 3) TTS ----------
-    audio = None
-    tts_cfg = cfg.get("tts", {})
-    if tts_cfg.get("enabled", True):
-        full_text = "。".join(
-            [payload.get("headline", "")]
-            + [s.get("content", "") for s in payload.get("sections", [])]
-            + [payload.get("disclaimer", "")]
+    # ---------- 3) TTS + 4) 出片（任何一步炸了都要告警，不能静默失败） ----------
+    try:
+        audio = None
+        tts_cfg = cfg.get("tts", {})
+        if tts_cfg.get("enabled", True):
+            full_text = "。".join(
+                [payload.get("headline", "")]
+                + [s.get("content", "") for s in payload.get("sections", [])]
+                + [payload.get("disclaimer", "")]
+            )
+            audio_path = out_dir / "voice.mp3"
+            if synthesize(
+                full_text,
+                tts_cfg.get("voice", "zh-CN-YunxiNeural"),
+                tts_cfg.get("rate", "+0%"),
+                audio_path,
+            ):
+                audio = audio_path
+                log.info("语音合成完成")
+
+        slides = render_slides(payload, out_dir / "slides", date_str, label)
+        video_path = build_video(
+            slides,
+            audio,
+            out_dir / "final.mp4",
+            fps=cfg["video"].get("fps", 30),
+            base_seconds=cfg["video"].get("slide_seconds", 5),
         )
-        audio_path = out_dir / "voice.mp3"
-        if synthesize(
-            full_text,
-            tts_cfg.get("voice", "zh-CN-YunxiNeural"),
-            tts_cfg.get("rate", "+0%"),
-            audio_path,
-        ):
-            audio = audio_path
-            log.info("语音合成完成")
+        log.info("视频生成完成：%s", video_path)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("出片失败")
+        _alert(
+            f"❌ 视频合成失败 · {date_str}",
+            [f"时段：{label}", f"原因：{str(exc)[:300]}", "处理：文案已生成但没出片，请查看 Actions 日志。"],
+        )
+        return 4
 
-    # ---------- 4) 出片 ----------
-    slides = render_slides(payload, out_dir / "slides", date_str, label)
-    video_path = build_video(
-        slides,
-        audio,
-        out_dir / "final.mp4",
-        fps=cfg["video"].get("fps", 30),
-        base_seconds=cfg["video"].get("slide_seconds", 5),
-    )
-    log.info("视频生成完成：%s", video_path)
-
-    # ---------- 5) 上传拿下载链接（可选） ----------
+    # ---------- 5) 上传拿下载链接（可选，失败不影响推送） ----------
     video_url = ""
     if cfg.get("host", {}).get("github_release", True):
-        video_url = upload_to_release(video_path, tag=f"{date_str}-{slot}")
-        if video_url:
-            log.info("下载链接：%s", video_url)
+        try:
+            video_url = upload_to_release(video_path, tag=f"{date_str}-{slot}")
+            if video_url:
+                log.info("下载链接：%s", video_url)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("上传 release 异常（不影响推送）：%s", exc)
 
     # ---------- 6) 推送 ----------
     if args.no_notify:
@@ -238,18 +259,22 @@ def main() -> int:
     lines.append("")
     lines.append("完整视频见下方附件或链接。")
 
-    results = notify_all(
-        env,
-        title,
-        lines,
-        video_path=video_path,
-        video_url=video_url,
-        docs=[
-            out_dir / "brief.md",
-            out_dir / "script.json",
-            out_dir / "compliance_report.json",
-        ],
-    )
+    try:
+        results = notify_all(
+            env,
+            title,
+            lines,
+            video_path=video_path,
+            video_url=video_url,
+            docs=[
+                out_dir / "brief.md",
+                out_dir / "script.json",
+                out_dir / "compliance_report.json",
+            ],
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.exception("推送异常")
+        results = {"notify_error": False, "error": str(exc)[:200]}
     (out_dir / "notify_result.json").write_text(
         json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8"
     )
