@@ -52,8 +52,29 @@ def _first(page, keys: list[str], timeout: int = 1500):
     return None
 
 
+def is_email_verify_dialog(page) -> bool:
+    """检测是否为「验证账号」邮箱验证码弹窗（含 发送验证码 / 验证码 / 验证并登录）。
+
+    这种弹窗不是图形点选验证码，不能交给视觉模型识别坐标，
+    应由 deepseek_web 的邮箱验证码流程（读邮箱填码）处理。
+    """
+    try:
+        body = page.locator("body").inner_text(timeout=2500)
+    except Exception:  # noqa: BLE001
+        return False
+    if "发送验证码" in body or "验证并登录" in body:
+        return True
+    return "验证账号" in body and "验证码" in body
+
+
 def find_captcha(page):
-    """返回可见的验证码组件 locator，没有则返回 None。"""
+    """返回可见的图形验证码组件 locator，没有则返回 None。
+
+    注意：邮箱验证码弹窗不是图形验证码，先排除，否则会误判成
+    「验证码组件区域过小」并抛错，导致真正的邮箱验证码流程没机会执行。
+    """
+    if is_email_verify_dialog(page):
+        return None
     for k in DETECT_SELECTORS:
         try:
             loc = page.locator(k).first
