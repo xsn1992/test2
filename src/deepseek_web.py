@@ -139,6 +139,18 @@ class DeepSeekWeb:
             loc.fill(text)
         DeepSeekWeb._pause(200, 600)
 
+    def _first_button(self, page, names: list[str], timeout: int = 3000, index: int = -1):
+        """按按钮角色+名称定位，避免点到同名文本节点；默认取最后一个（通常是表单按钮）。"""
+        for name in names:
+            try:
+                loc = page.get_by_role("button", name=name, exact=False)
+                loc.first.wait_for(state="visible", timeout=timeout)
+                n = loc.count()
+                return loc.nth(index if index < n else n - 1)
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
     def _first(self, page, keys: list[str], timeout: int = 8000):
         for k in keys:
             try:
@@ -335,11 +347,19 @@ class DeepSeekWeb:
 
     def _accept_cookies(self, page) -> None:
         """Cookie 弹窗会挡住登录按钮，先处理掉。"""
-        btn = self._first(page, self.sel["cookie_accept"], timeout=3000)
-        if btn is not None:
+        for _ in range(2):
+            btn = self._first_button(
+                page, ["接受全部", "Accept all", "仅接受必要 Cookies", "必要 Cookies"], timeout=2500
+            )
+            if btn is None:
+                return
             log.info("关闭 Cookie 弹窗")
             self._human_click(page, btn)
-            page.wait_for_timeout(random.randint(600, 1200))
+            page.wait_for_timeout(random.randint(800, 1400))
+            # 弹窗消失才算成功；还在就换下一个按钮再点
+            still = self._first_button(page, ["接受全部", "Accept all"], timeout=1200)
+            if still is None:
+                return
 
     def _login_with_password(self, page) -> None:
         """用邮箱/密码登录（凭据来自环境变量 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD）。"""
@@ -348,7 +368,7 @@ class DeepSeekWeb:
 
         self._accept_cookies(page)
 
-        btn = self._first(page, self.sel["login"], timeout=8000)
+        btn = self._first_button(page, ["登录", "Log in"], timeout=8000, index=-1)
         if btn is not None:
             self._human_click(page, btn)
             page.wait_for_timeout(random.randint(1000, 1800))
@@ -370,13 +390,15 @@ class DeepSeekWeb:
         self._human_type(pass_box, self.password)
         page.wait_for_timeout(random.randint(400, 900))
 
-        submit = self._first(page, self.sel["login_submit"], timeout=4000)
+        submit = self._first_button(page, ["登录", "登 录", "Log in"], timeout=4000, index=-1)
+        if submit is None:
+            submit = self._first(page, self.sel["login_submit"], timeout=3000)
         if submit is not None:
             self._human_click(page, submit)
             # 真人提交后会等跳转；若还在登录页，再点一次（排除弹窗遮挡/首次点击没生效）
             page.wait_for_timeout(random.randint(2500, 3500))
             if "sign_in" in page.url:
-                submit2 = self._first(page, self.sel["login_submit"], timeout=3000)
+                submit2 = self._first_button(page, ["登录", "登 录"], timeout=3000, index=-1)
                 if submit2 is not None:
                     self._human_click(page, submit2)
         else:
