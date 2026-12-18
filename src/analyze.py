@@ -152,6 +152,20 @@ def _normalize(obj: dict) -> dict:
             content = str(s.get("content") or "").strip()
             if content:
                 sections.append({"title": title or "复盘", "content": content})
+
+    # 兼容网页版 DeepSeek 的常见输出：不写 sections，而是给一整段 script 长稿
+    # （它联网后更倾向输出流畅口播稿，质量反而更好）。按空行切成多段。
+    if not sections:
+        script = obj.get("script") or obj.get("content") or ""
+        if isinstance(script, list):
+            script = "\n".join(str(x) for x in script)
+        script = str(script).strip()
+        if script:
+            parts = [p.strip() for p in re.split(r"\n\s*\n", script) if p.strip()]
+            for i, part in enumerate(parts):
+                # 用 highlights 里的短句当小标题，没有就用序号
+                title = highlights[i] if i < len(highlights) else f"观点{i + 1}"
+                sections.append({"title": title[:10], "content": part})
     if not sections:
         raise ValueError("sections 为空或格式不对")
 
