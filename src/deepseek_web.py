@@ -88,6 +88,15 @@ class DeepSeekWebError(RuntimeError):
     pass
 
 
+def _launch(p, headless: bool):
+    """优先用系统安装的真实 Chrome（指纹更接近真人），没有则退回 Chromium。"""
+    try:
+        return p.chromium.launch(channel="chrome", headless=headless, args=LAUNCH_ARGS)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("系统 Chrome 不可用，改用 Chromium：%s", exc)
+        return p.chromium.launch(headless=headless, args=LAUNCH_ARGS)
+
+
 class DeepSeekWeb:
     def __init__(self, cfg: dict | None = None):
         cfg = cfg or {}
@@ -188,7 +197,7 @@ class DeepSeekWeb:
         use_search = self.web_search if web_search is None else web_search
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=self.headless, args=LAUNCH_ARGS)
+            browser = _launch(p, self.headless)
             ctx = browser.new_context(
                 storage_state=self.state_file if Path(self.state_file).exists() else None,
                 locale="zh-CN",
@@ -410,18 +419,21 @@ class DeepSeekWeb:
         submit = self._first_button(page, ["登录", "登 录", "Log in"], timeout=4000, index=-1)
         if submit is None:
             submit = self._first(page, self.sel["login_submit"], timeout=3000)
+
+        # 真人提交：先点按钮；没跳转就用密码框回车（绕过自绘按钮监听问题）
         if submit is not None:
             self._human_click(page, submit)
-            # 真人提交后会等跳转；若还在登录页，再点一次（排除弹窗遮挡/首次点击没生效）
-            page.wait_for_timeout(random.randint(2500, 3500))
-            if "sign_in" in page.url:
-                submit2 = self._first_button(page, ["登录", "登 录"], timeout=3000, index=-1)
-                if submit2 is not None:
-                    self._human_click(page, submit2)
-        else:
-            pass_box.press("Enter")
-            self._pause(100, 300)
+        page.wait_for_timeout(random.randint(2500, 3500))
+        if "sign_in" in page.url:
+            log.info("点击登录后仍在登录页，改用回车提交")
+            try:
+                pass_box.click()
+                pass_box.press("Enter")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("回车提交失败：%s", exc)
         page.wait_for_timeout(random.randint(3500, 5000))
+
+        log.info("登录阶段网络请求：%s", auth_events[-12:] if auth_events else "（无）")
 
         # 登录过程可能弹验证码（多种文案都检查）
         self._handle_captcha(page)
@@ -532,7 +544,7 @@ def login_helper() -> None:
 
     state_file = "deepseek_state.json"
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False, args=LAUNCH_ARGS)
+        browser = _launch(p, False)
         ctx = browser.new_context(locale="zh-CN", viewport={"width": 1440, "height": 900})
         page = ctx.new_page()
         page.goto(HOME, timeout=60000)
@@ -552,7 +564,7 @@ def login_auto() -> None:
         raise DeepSeekWebError("请先设置环境变量 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD")
     headless = os.environ.get("DEEPSEEK_HEADLESS", "").lower() in ("1", "true", "yes")
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless, args=LAUNCH_ARGS)
+        browser = _launch(p, headless)
         ctx = browser.new_context(locale="zh-CN", viewport={"width": 1440, "height": 900})
         ctx.add_init_script(STEALTH_JS)
         page = ctx.new_page()
