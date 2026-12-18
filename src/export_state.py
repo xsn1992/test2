@@ -24,9 +24,13 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from pathlib import Path
 
-from deepseek_web import HOME, _launch, STEALTH_JS, UA
+try:
+    from src.deepseek_web import HOME, _launch, STEALTH_JS, UA
+except ModuleNotFoundError:  # 直接运行本文件时兼容
+    from deepseek_web import HOME, _launch, STEALTH_JS, UA
 
 
 def main() -> None:
@@ -47,19 +51,47 @@ def main() -> None:
         page = ctx.new_page()
         page.goto(HOME, wait_until="domcontentloaded", timeout=90000)
 
-        print("\n" + "=" * 60)
-        print("请在打开的浏览器窗口里登录 DeepSeek（扫码/手机号均可）。")
-        print("如果弹出图形验证码，请手动点一下完成登录。")
-        print("确认已经进入能输入问题的对话界面后，回到这里按【回车】继续…")
-        print("=" * 60)
-        input()
+        print("\n" + "=" * 60, flush=True)
+        print("请在打开的浏览器窗口里登录 DeepSeek（扫码/手机号均可）。", flush=True)
+        print("如果弹出图形验证码，请手动点一下完成登录。", flush=True)
+        print("脚本会自动检测登录是否完成，最长等待 5 分钟，无需回来按回车。", flush=True)
+        print("=" * 60, flush=True)
+
+        # 自动轮询检测登录：出现输入框且不在登录页 = 已登录
+        deadline = time.time() + 300
+        logged_in = False
+        while time.time() < deadline:
+            try:
+                url = (page.url or "").lower()
+                not_login_page = not any(k in url for k in ("sign_in", "/login", "passport"))
+                box = page.locator("textarea, div[contenteditable='true']")
+                has_box = box.count() > 0 and box.first.is_visible()
+                if not_login_page and has_box:
+                    logged_in = True
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            page.wait_for_timeout(1000)
+
+        if not logged_in:
+            print("\n等待超时：未检测到登录成功。请重跑脚本并在窗口里完成登录。", flush=True)
+            browser.close()
+            raise SystemExit(1)
+
+        # 稍等 token 写入 localStorage 再保存
+        page.wait_for_timeout(2500)
+        print("\n检测到登录成功，正在导出登录态…", flush=True)
 
         # 保存完整登录态：cookies + localStorage origins
         ctx.storage_state(path=str(state_file))
         browser.close()
 
     raw = state_file.read_bytes()
-    b64 = base64.b64encode(raw).decode("ascii")
+    # 用 gzip 压缩再 base64：DeepSeek 的 localStorage 里功能配置很大，
+    # 明文 base64 加密后会超 GitHub Secret 64KB 上限。压缩后约 10KB，安全。
+    import gzip
+
+    b64 = base64.b64encode(gzip.compress(raw, compresslevel=9)).decode("ascii")
     b64_file.write_text(b64, encoding="ascii")
 
     # 简单体检：确认关键 token 是否抓到

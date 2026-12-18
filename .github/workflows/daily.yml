@@ -67,8 +67,20 @@ jobs:
       - name: 还原 DeepSeek 登录态（provider=deepseek_web 时需要）
         if: env.DEEPSEEK_STATE_B64 != ''
         shell: bash
-        # 解码失败不中断：删掉坏文件，让 deepseek_web 报「缺少登录态」并触发企业微信告警 + 回退 api
-        run: echo "$DEEPSEEK_STATE_B64" | base64 -d > deepseek_state.json 2>/dev/null || rm -f deepseek_state.json
+        # 兼容两种格式：gzip+base64（推荐，登录态大时用）和明文 base64。
+        # 先按 gzip 尝试，失败再按明文；两者都失败就删掉坏文件，让 deepseek_web 告警 + 回退 api。
+        run: |
+          set +e
+          echo "$DEEPSEEK_STATE_B64" | base64 -d | gzip -dc > deepseek_state.json 2>/dev/null
+          if [ $? -ne 0 ] || [ ! -s deepseek_state.json ]; then
+            echo "$DEEPSEEK_STATE_B64" | base64 -d > deepseek_state.json 2>/dev/null
+          fi
+          if [ ! -s deepseek_state.json ]; then
+            echo "登录态解码失败，删除坏文件并回退 api"
+            rm -f deepseek_state.json
+          else
+            echo "登录态还原成功：$(wc -c < deepseek_state.json) 字节"
+          fi
 
       - name: 运行主流程
         shell: bash
