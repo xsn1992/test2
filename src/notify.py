@@ -236,6 +236,10 @@ def wecom_upload_media(key: str, path: Path) -> str:
         log.error("企业微信上传文件不存在：%s", path)
         return ""
     size = path.stat().st_size
+    if size < 10:
+        # 企业微信对空文件/极小文件返回 40006 invalid file size
+        log.warning("企业微信跳过过小文件（%d 字节）：%s", size, path.name)
+        return ""
     if size > WECOM_FILE_LIMIT:
         log.error("企业微信文件超过 20MB 限制（%.1fMB）：%s", size / 1048576, path.name)
         return ""

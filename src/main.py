@@ -148,7 +148,18 @@ def main() -> int:
     # ---------- 2) 合规清洗 ----------
     clean, changes = sanitize_payload(payload)
     (out_dir / "compliance_report.json").write_text(
-        json.dumps(changes, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(
+            {
+                "date": date_str,
+                "slot": slot,
+                "label": label,
+                "count": len(changes),
+                "changes": changes,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
     )
     if changes:
         log.warning("合规清洗改动了 %d 处，详见 compliance_report.json", len(changes))
