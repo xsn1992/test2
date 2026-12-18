@@ -126,8 +126,8 @@ def main() -> int:
                     f"时段：{label}",
                     f"原因：{reason}",
                     "处理：已自动回退到备用 API 继续生成，本次内容不受影响。",
-                    "你需要做的：在能开浏览器的电脑上重新执行 `python -m src.deepseek_web --login` 扫码登录，",
-                    "然后把新的 deepseek_state.json 做 base64 更新到仓库 Secret `DEEPSEEK_STATE_B64`。",
+                    "你需要做的：在能开浏览器的电脑上执行 `python -m src.export_state` 登录后导出登录态，",
+                    "把打印出的 base64 更新到仓库 Secret `DEEPSEEK_STATE_B64`（这一步能跳过验证码）。",
                 ],
             )
         else:

@@ -4,4 +4,8 @@ __pycache__/
 output/
 cookies.json
 deepseek_state.json
+state.b64
 .venv/
+# 本地诊断脚本，含明文 key，禁止推送
+_test_*.py
+*.zip

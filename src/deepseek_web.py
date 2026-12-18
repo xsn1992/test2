@@ -217,21 +217,26 @@ class DeepSeekWeb:
             ctx.add_init_script(STEALTH_JS)
             page = ctx.new_page()
 
+            had_state = Path(self.state_file).exists()
             page.goto(HOME, wait_until="domcontentloaded", timeout=90000)
             page.wait_for_timeout(3000)
 
             self._accept_cookies(page)
 
-            # 验证码：先尝试自动识别（视觉模型点选）
-            self._handle_captcha(page)
-
-            # 邮箱验证码弹窗（机房 IP 触发）：自动读取并填入
-            self._handle_email_verification(page)
-
-            # 登录态检查；失效时尝试账号密码自动登录
-            if "sign_in" in page.url or self._first(page, self.sel["login"], timeout=3000):
+            # ---- 登录态优先：带有效 storage_state 时页面直接进对话，绝不弹登录/验证码 ----
+            # 先判断是否已登录。已登录就完全跳过验证码与邮箱验证，从源头避开 hCaptcha。
+            logged_in = self._is_logged_in(page)
+            if logged_in:
+                log.info("已登录（%s）——跳过图形验证码与邮箱验证，直接进入对话",
+                         "使用已有 storage_state" if had_state else "会话有效")
+            else:
+                log.info("未登录（%s），进入登录流程",
+                         "但携带的 storage_state 已失效" if had_state else "无 storage_state")
+                # 登录页才可能有 hCaptcha / 邮箱验证，未登录时先处理掉
+                self._handle_captcha(page)
+                self._handle_email_verification(page)
                 if self.email and self.password:
-                    log.info("检测到未登录，用账号密码自动登录：%s", self.email)
+                    log.info("用账号密码自动登录：%s", self.email)
                     self._login_with_password(page)
                     self._handle_captcha(page)
                     self._handle_email_verification(page)
@@ -240,7 +245,16 @@ class DeepSeekWeb:
                     shot = self._shot(page, "deepseek_login_required")
                     browser.close()
                     raise DeepSeekWebError(
-                        f"登录态失效且没有配置账号密码，请执行 --login（截图：{shot}）"
+                        f"登录态失效且没有配置账号密码，请执行 --login-export 重新导出登录态"
+                        f"并更新仓库 Secret DEEPSEEK_STATE_B64（截图：{shot}）"
+                    )
+
+                # 登录流程走完再复核一次，仍没登录就判失败
+                if not self._is_logged_in(page):
+                    shot = self._shot(page, "deepseek_login_still_failed")
+                    browser.close()
+                    raise DeepSeekWebError(
+                        f"登录后仍未进入对话页，登录失败（截图：{shot}）"
                     )
 
             # 新对话，避免上下文干扰
@@ -501,6 +515,39 @@ class DeepSeekWeb:
         log.info("邮箱验证码已提交：%s", code[:2] + "****")
         return True
 
+    def _is_logged_in(self, page) -> bool:
+        """判断是否已经处于登录态（能直接在对话框提问）。
+
+        判定优先级：
+          1. URL 含 sign_in / login → 未登录
+          2. 出现「登录 / Log in」按钮且同时没有输入框 → 未登录
+          3. 能找到输入框（textarea / contenteditable）→ 已登录
+          4. 兜底：body 文本含明显登录引导词 → 未登录
+        带有效 storage_state 时第 3 条命中，直接跳过所有验证码环节。
+        """
+        url = (page.url or "").lower()
+        if "sign_in" in url or "/login" in url or "passport" in url:
+            return False
+
+        # 找输入框：已登录的核心标志
+        box = self._first(page, self.sel["input"], timeout=6000)
+        if box is not None:
+            return True
+
+        # 没输入框但有明显登录按钮 → 未登录
+        if self._first(page, self.sel["login"], timeout=1500) is not None:
+            return False
+
+        # 兜底读 body
+        try:
+            body = page.locator("body").inner_text(timeout=3000)
+        except Exception:  # noqa: BLE001
+            return False
+        for kw in ("登录/注册", "立即登录", "登录后使用", "请先登录"):
+            if kw in body:
+                return False
+        return False
+
     def _accept_cookies(self, page) -> None:
         """Cookie 弹窗会挡住登录按钮，先处理掉。"""
         for _ in range(2):
@@ -728,5 +775,9 @@ if __name__ == "__main__":
         login_helper()
     elif "--login-auto" in sys.argv:
         login_auto()
+    elif "--login-export" in sys.argv:
+        from src.export_state import main as export_main
+
+        export_main()
     else:
-        print("用法：python -m src.deepseek_web --login | --login-auto")
+        print("用法：python -m src.deepseek_web --login | --login-auto | --login-export")
