@@ -488,7 +488,13 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
             "B 找不同「与所在行其他对象不同」：4×4网格里唯一不同项，"
             "返回 {\"type\":\"click\",\"x\":x,\"y\":y}\n"
             "C 多选图片「点击所有」「包含X」：返回 {\"type\":\"clicks\",\"points\":[[x,y],...]}\n"
-            "D 单点目标：返回 {\"type\":\"click\",\"x\":x,\"y\":y}\n"
+            "D 极值单选「最小的」「最大的」「找出最小/最大的X」「颜色最深/最浅」："
+            "网格里有多个同类物体，只有一个满足极值（如最小的红色物品），"
+            "严格按题目限定的颜色和大小比较，返回唯一那个的中心 "
+            "{\"type\":\"click\",\"x\":x,\"y\":y}\n"
+            "E 规律破坏「破坏行排列规律」「不符合规律」：找出唯一破坏规律的元素，"
+            "返回 {\"type\":\"click\",\"x\":x,\"y\":y}\n"
+            "F 单点目标：返回 {\"type\":\"click\",\"x\":x,\"y\":y}\n"
             f"所有坐标是相对这张 {iw}x{ih} 截图的像素值。只返回 JSON，不要解释。"
         )
         action = _vision_action(img, prompt, cfg)

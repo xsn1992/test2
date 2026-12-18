@@ -178,34 +178,78 @@ def _normalize(obj: dict) -> dict:
     }
 
 
+def _clean_speech(text: str) -> str:
+    """清理 DeepSeek 联网搜索留下的引用角标（- 1 - 3、[1]、¹ 等）。"""
+    # DeepSeek 联网回答会在句尾插入 "- 1 - 3" 形式的引用标记，单独成行或跟在句中
+    text = re.sub(r"(?:\s*[-—–]\s*\d+\s*){2,}", "", text)  # "- 1 - 3 - 5"
+    text = re.sub(r"\[\d+\]", "", text)  # [1]
+    text = re.sub(r"(?m)^\s*[-—–]\s*\d+\s*$", "", text)  # 独占一行的 "- 8"
+    # 清理因此产生的多余空行和行尾孤立符号
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _plain_text_to_result(text: str) -> dict:
+    """把纯文本口播稿转成视频渲染所需结构（新版提示词不再要求 JSON）。"""
+    text = _clean_speech(text)
+    text = re.sub(r"^```(?:markdown|text)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text).strip()
+    # 按空行切段；只有一段时按中文句号粗切成多段
+    parts = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    if len(parts) == 1:
+        sents = [s.strip() for s in re.split(r"(?<=[。！？])", text) if s.strip()]
+        parts, buf = [], ""
+        for s in sents:
+            buf += s
+            if len(buf) >= 90:
+                parts.append(buf)
+                buf = ""
+        if buf:
+            parts.append(buf)
+    if not parts:
+        raise ValueError("纯文本为空")
+
+    headline = (re.split(r"[。！？\n]", parts[0])[0].strip() or "今日市场复盘")[:18]
+    highlights = [re.split(r"[。！？]", p)[0].strip()[:14] for p in parts[:3]]
+    sections = []
+    for i, p in enumerate(parts):
+        title = (highlights[i] if i < len(highlights) else f"观点{i + 1}")
+        sections.append({"title": title[:10] or f"观点{i + 1}", "content": p})
+    return {
+        "headline": headline,
+        "cover_title": headline[:12],
+        "highlights": highlights,
+        "sections": sections,
+        "disclaimer": "以上内容仅为公开市场信息梳理与知识分享，不构成任何投资建议。市场有风险，投资需谨慎。",
+    }
+
+
+def _parse_response(content: str) -> dict:
+    """统一解析：优先按 JSON；失败则当纯文本口播稿处理。"""
+    try:
+        return _normalize(_extract_json(content))
+    except Exception:  # noqa: BLE001
+        log.info("未识别到 JSON，按纯文本口播稿处理（%d 字）", len(content))
+        return _plain_text_to_result(content)
+
+
 def _run_one(provider: str, cfg: dict, messages: list[dict]) -> dict:
     ask = _ask_web if provider == "deepseek_web" else _ask_api
 
     last_exc: Exception | None = None
-    msgs = list(messages)
-    for attempt in range(1, 3):  # JSON 解析失败最多再来一次
-        content = ask(cfg, msgs)
+    for attempt in range(1, 3):
+        content = ask(cfg, messages)
         try:
-            return _normalize(_extract_json(content))
+            result = _parse_response(content)
+            log.info("[%s] 解析成功：%d 段，headline=%s",
+                     provider, len(result["sections"]), result["headline"][:20])
+            return result
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-            log.warning("[%s] 第 %d 次 JSON 解析/校验失败：%s", provider, attempt, exc)
-            # 打印原始回答前 600 字，便于定位是换行/裸引号/思考过程混入等问题
+            log.warning("[%s] 第 %d 次解析失败：%s", provider, attempt, exc)
             log.warning("[%s] 原始回答片段：%s", provider, content[:600].replace("\n", "\\n"))
-            if attempt == 1:
-                msgs = messages + [
-                    {"role": "assistant", "content": content},
-                    {
-                        "role": "user",
-                        "content": (
-                            "你刚才的输出不是合法 JSON，或缺少 sections。"
-                            "请只输出一个 JSON 对象，必须包含 headline、cover_title、"
-                            "highlights（3 条）、sections（4-5 段，每段有 title 和 content）、disclaimer，"
-                            "不要任何解释文字，不要 markdown 代码块。"
-                        ),
-                    },
-                ]
-    raise LLMError(f"[{provider}] JSON 解析/校验两次均失败：{last_exc}")
+    raise LLMError(f"[{provider}] 解析两次均失败：{last_exc}")
 
 
 def analyze(

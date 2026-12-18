@@ -6,6 +6,8 @@ cookies.json
 deepseek_state.json
 state.b64
 .venv/
-# 本地诊断脚本，含明文 key，禁止推送
+# 本地诊断脚本/截图，含明文 key 或账号信息，禁止推送
 _test_*.py
+_diag_*.py
+_diag_*.png
 *.zip
