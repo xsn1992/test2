@@ -177,6 +177,10 @@ def solve(page, cfg: dict, screenshot_dir: str = "output") -> bool:
         try:
             box = widget.bounding_box()
             if not box or box["width"] < 40 or box["height"] < 40:
+                # 组件太小可能是文本节点，保存整页截图供诊断
+                full = outdir / f"captcha_small_widget_{int(time.time())}.png"
+                page.screenshot(path=str(full))
+                log.warning("验证码组件区域过小，已保存整页截图：%s，box=%s", full, box)
                 raise CaptchaError("验证码组件没有有效区域")
             shot = outdir / f"captcha_{int(time.time())}_{attempt}.png"
             widget.screenshot(path=str(shot))

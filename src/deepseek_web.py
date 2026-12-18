@@ -360,7 +360,9 @@ class DeepSeekWeb:
         try:
             solve(page, cfg, screenshot_dir=str(self.screenshot_dir))
         except CaptchaError as exc:
-            raise DeepSeekWebError(f"验证码自动识别失败：{exc}") from exc
+            # 失败时保存整页截图，artifact 里能看到验证码真实样式
+            shot = self._shot(page, "deepseek_captcha_failed")
+            raise DeepSeekWebError(f"验证码自动识别失败：{exc}（截图：{shot}）") from exc
 
     def _accept_cookies(self, page) -> None:
         """Cookie 弹窗会挡住登录按钮，先处理掉。"""
