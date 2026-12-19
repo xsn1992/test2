@@ -521,6 +521,27 @@ def _click_submit(page) -> bool:
     return False
 
 
+def _refresh_captcha(page) -> bool:
+    """点击 hCaptcha 的「换一张/刷新」按钮换一道新题（按钮在 challenge iframe 内部）。
+
+    用于图块未加载导致连续识别返回空时主动换题，而不是对着同一张空图反复重试。
+    找不到按钮时返回 False，由调用方改走「延长等待」或「回退通用识别」。
+    """
+    frame = find_hcaptcha_frame(page)
+    scopes = [frame, page] if frame is not None else [page]
+    keys = REFRESH_SELECTORS + ["text=换一题", "text=换一个", "[aria-label*='Refresh']"]
+    for scope in scopes:
+        loc = _first(scope, keys, timeout=1000)
+        if loc is not None:
+            try:
+                loc.click()
+                log.info("hCaptcha 已点击「换一张」换题")
+                return True
+            except Exception:  # noqa: BLE001
+                continue
+    return False
+
+
 def _wait_hcaptcha_gone(page, timeout_ms: int = 8000) -> bool:
     """等待 hCaptcha 窗口消失（通过后 iframe 会隐藏或移除）。连续 3 次不可见才算消失。"""
     waited = 0
@@ -733,6 +754,7 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
     outdir = Path(screenshot_dir)
     outdir.mkdir(parents=True, exist_ok=True)
     max_attempts = int(cfg.get("max_attempts", 5))
+    grid_empty_streak = 0  # 网格题连续返回空结果的次数（图块未加载/题型不符的信号）
 
     for attempt in range(1, max_attempts + 1):
         if not has_hcaptcha(page):
@@ -808,9 +830,29 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
                              attempt, max_attempts)
                     page.wait_for_timeout(1000)
                     continue
-                log.warning("hCaptcha 网格题型未识别出目标格（%d/%d），重试当前页", attempt, max_attempts)
-                page.wait_for_timeout(1500)
-                continue
+                # 网格题 5 票全空，通常是图块还没异步加载出来（对比图候选格是空白的），
+                # 不是模型识别错。单纯等 1.5 秒重试同一张图往往连续空到耗尽尝试。
+                # 加强：①延长等待让图块加载 ②连续 2 次空就点「换一张」换题
+                # ③连续 3 次空则跳出网格分支，回退通用 prompt 按题干文字识别。
+                grid_empty_streak += 1
+                log.warning("hCaptcha 网格题型未识别出目标格（%d/%d，连续空 %d 次）",
+                            attempt, max_attempts, grid_empty_streak)
+                if grid_empty_streak >= 2:
+                    changed = _refresh_captcha(page)
+                    if changed:
+                        log.info("hCaptcha 连续空结果，已点「换一张」换题")
+                        grid_empty_streak = 0
+                        page.wait_for_timeout(2500)
+                        continue
+                if grid_empty_streak >= 3:
+                    # 一直空说明这张图/这类网格布局识别不了，回退通用 prompt 重新判断题型
+                    log.warning("hCaptcha 网格题连续 %d 次空，回退通用视觉识别", grid_empty_streak)
+                    grid_empty_streak = 0
+                    page.wait_for_timeout(3000)  # 让图块有更长时间加载
+                    # 不 continue，落到下面的通用 prompt 分支
+                else:
+                    page.wait_for_timeout(2500)  # 比原来的 1500 更久，给图块加载时间
+                    continue
 
         prompt = (
             f"这是 hCaptcha 验证码窗口的截图，尺寸 {iw}x{ih}。"
