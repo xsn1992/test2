@@ -730,8 +730,13 @@ class DeepSeekWeb:
             page.wait_for_timeout(2500)
 
             if not self._send_failed(page):
-                log.info("消息发送成功（第 %d 次）", attempt)
-                return
+                # 二次确认：实测 2.5 秒时页面还没报错，5 分钟后却显示
+                # 「消息未能发送，请稍后重试」。这里多等 3 秒再确认一次，
+                # 避免把迟到的发送失败误判为成功。
+                page.wait_for_timeout(3000)
+                if not self._send_failed(page):
+                    log.info("消息发送成功（二次确认，第 %d 次）", attempt)
+                    return
 
             log.warning("消息未能发送（第 %d/3 次），重试…", attempt)
             page.wait_for_timeout(1500 * attempt)
@@ -764,6 +769,12 @@ class DeepSeekWeb:
             cur = self._read_answer(page)
             if cur:
                 ever_had_text = True
+
+            # 迟到的发送失败：提交时没报，等待过程中才出现红字。
+            # 早失败早抛错，避免干等满 300 秒。
+            if not cur and self._send_failed(page):
+                shot = self._shot(page, "wait_answer_send_failed")
+                raise DeepSeekWebError(f"等待回答期间检测到消息发送失败（截图：{shot}）")
 
             # 还在生成中（停止生成按钮还在）→ 继续等，重置稳定计数
             stopping = self._first(page, self.sel["stop"], timeout=600)

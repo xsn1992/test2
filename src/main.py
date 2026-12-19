@@ -139,7 +139,9 @@ def main() -> int:
                     f"时段：{label}",
                     f"原因：{reason}",
                     "处理：已自动回退到备用 API 继续生成，本次内容不受影响。",
+                    "本告警已强制同步到钉钉备用通道。",
                 ],
+                force_dingtalk=True,
             )
 
     try:
