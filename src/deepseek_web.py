@@ -315,9 +315,65 @@ class DeepSeekWeb:
             page.wait_for_timeout(random.randint(500, 1000))
 
             # 发送（带失败重试：机房 IP 下 DeepSeek 偶发「消息未能发送，请稍后重试」）
-            self._submit_with_retry(page, box, prompt)
-            log.info("已提交，等待回答（最长 %ss）…", self.timeout)
-            text = self._wait_answer(page)
+            api_events: list[str] = []
+
+            def _on_api_resp(resp):
+                u = resp.url
+                if "chat.deepseek.com/api" in u and any(
+                    k in u for k in ("chat", "pow", "completion", "search", "session")
+                ):
+                    body = ""
+                    try:
+                        body = resp.text()[:300]
+                    except Exception:  # noqa: BLE001
+                        pass
+                    api_events.append(f"{resp.status} {u.split('?')[0]} body={body}")
+
+            def _on_api_fail(req):
+                if "chat.deepseek.com" in req.url:
+                    api_events.append(f"FAILED {req.failure} {req.url.split('?')[0]}")
+
+            page.on("response", _on_api_resp)
+            page.on("requestfailed", _on_api_fail)
+
+            text = ""
+            last_exc: Exception | None = None
+            for ask_attempt in (1, 2):
+                try:
+                    if ask_attempt > 1:
+                        log.warning("消息发送失败，刷新页面后重试（第 %d/2 次）", ask_attempt)
+                        page.goto(HOME, wait_until="domcontentloaded", timeout=90000)
+                        page.wait_for_timeout(3000)
+                        nc2 = self._first(page, self.sel["new_chat"], timeout=4000)
+                        if nc2:
+                            self._human_click(page, nc2)
+                            page.wait_for_timeout(random.randint(900, 1600))
+                        self.ensure_toggles(page, want_search=use_search, want_thinking=self.deep_thinking)
+                        box = self._first(page, self.sel["input"], timeout=20000)
+                        if box is None:
+                            shot = self._shot(page, "deepseek_no_input_retry")
+                            raise DeepSeekWebError(f"重试时未找到输入框（截图：{shot}）")
+                        self._human_click(page, box)
+                        self._human_type(box, prompt)
+                        page.wait_for_timeout(random.randint(500, 1000))
+
+                    self._submit_with_retry(page, box, prompt)
+                    log.info("已提交，等待回答（最长 %ss）…", self.timeout)
+                    log.info("发送接口记录：%s", api_events[-8:] if api_events else "（无）")
+                    text = self._wait_answer(page)
+                    last_exc = None
+                    break
+                except DeepSeekWebError as exc:
+                    last_exc = exc
+                    msg = str(exc)
+                    if "发送失败" in msg or "未能发送" in msg:
+                        log.warning("发送失败（第 %d/2 次）：%s；接口记录=%s",
+                                    ask_attempt, msg, api_events[-10:] if api_events else "（无）")
+                        if ask_attempt == 1:
+                            continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
 
             # 保存最新登录态
             try:
