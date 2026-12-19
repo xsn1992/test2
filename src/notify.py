@@ -318,8 +318,13 @@ def notify_all(
     video_path: Path | None = None,
     video_url: str = "",
     docs: list[Path] | None = None,
+    force_dingtalk: bool = False,
 ) -> dict:
-    """按环境变量里配置的通道逐个推送，返回每个通道的结果。"""
+    """按环境变量里配置的通道逐个推送，返回每个通道的结果。
+
+    force_dingtalk=True 时，即使企业微信成功也强制发钉钉。
+    用于「DeepSeek 登录失败」这类必须留痕到备用通道的告警。
+    """
     results: dict[str, bool] = {}
 
     text = title + "\n\n" + "\n".join(lines)
@@ -361,10 +366,12 @@ def notify_all(
             log.error("企业微信推送异常：%s", exc)
             results["wecom_error"] = False
 
-    # 4) 钉钉（备用通道：企业微信没配，或企业微信推送失败时才发）
+    # 4) 钉钉（备用通道：企业微信没配/推送失败/force_dingtalk 时发）
     dt_hook = env.get("DINGTALK_WEBHOOK", "")
-    if dt_hook and (not wecom_url or not wecom_ok):
-        if wecom_url:
+    if dt_hook and (force_dingtalk or not wecom_url or not wecom_ok):
+        if force_dingtalk:
+            log.warning("强制发送钉钉告警（登录失败等必须留痕场景）")
+        elif wecom_url:
             log.warning("企业微信推送失败，切到备用通道钉钉")
         results["dingtalk_webhook"] = dingtalk_webhook(
             dt_hook,

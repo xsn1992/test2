@@ -104,12 +104,12 @@ def main() -> int:
     # ---- 容错：DeepSeek 网页版登录失败/调用失败时，立刻通过企业微信告警 ----
     notify_on = not args.no_notify
 
-    def _alert(title: str, lines: list[str]) -> None:
+    def _alert(title: str, lines: list[str], force_dingtalk: bool = False) -> None:
         if not notify_on:
             log.warning("（已禁用推送）告警：%s %s", title, " | ".join(lines))
             return
         try:
-            r = notify_all(env, title, lines)
+            r = notify_all(env, title, lines, force_dingtalk=force_dingtalk)
             log.info("告警推送结果：%s", r)
         except Exception as alert_exc:  # noqa: BLE001
             log.error("告警推送异常：%s", alert_exc)
@@ -128,7 +128,9 @@ def main() -> int:
                     "处理：已自动回退到备用 API 继续生成，本次内容不受影响。",
                     "你需要做的：在能开浏览器的电脑上执行 `python -m src.export_state` 登录后导出登录态，",
                     "把打印出的 base64 更新到仓库 Secret `DEEPSEEK_STATE_B64`（这一步能跳过验证码）。",
+                    "本告警已强制同步到钉钉备用通道。",
                 ],
+                force_dingtalk=True,
             )
         else:
             _alert(
