@@ -107,6 +107,9 @@ class DeepSeekWeb:
         cfg = cfg or {}
         self.state_file = cfg.get("state_file", "deepseek_state.json")
         self.headless = cfg.get("headless", True)
+        # force_login=True：忽略本地 storage_state，强制在云端走账号密码登录，
+        # 让 DeepSeek 会话在云端 IP 下新建，避免「本地登录态跨 IP 重放」被后端拒绝。
+        self.force_login = bool(cfg.get("force_login", False))
         self.timeout = int(cfg.get("timeout", 300))
         self.web_search = cfg.get("web_search", True)
         # 深度思考(R1)会大幅拖慢回答（实测常在 240s 超时）且易输出结构跑偏；
@@ -238,8 +241,11 @@ class DeepSeekWeb:
 
         with sync_playwright() as p:
             browser = _launch(p, self.headless)
+            use_state = Path(self.state_file).exists() and not self.force_login
+            if self.force_login:
+                log.info("force_login=True：忽略 storage_state，强制走云端账号密码登录")
             ctx = browser.new_context(
-                storage_state=self.state_file if Path(self.state_file).exists() else None,
+                storage_state=self.state_file if use_state else None,
                 locale="zh-CN",
                 timezone_id="Asia/Shanghai",
                 viewport={"width": 1440, "height": 900},
@@ -248,7 +254,7 @@ class DeepSeekWeb:
             ctx.add_init_script(STEALTH_JS)
             page = ctx.new_page()
 
-            had_state = Path(self.state_file).exists()
+            had_state = use_state
             page.goto(HOME, wait_until="domcontentloaded", timeout=90000)
             page.wait_for_timeout(3000)
 

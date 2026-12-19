@@ -94,6 +94,7 @@ def main() -> int:
             **(cfg.get("deepseek_web", {}) or {}),
             "email": env.get("DEEPSEEK_EMAIL", ""),
             "password": env.get("DEEPSEEK_PASSWORD", ""),
+            "force_login": env.get("DEEPSEEK_FORCE_LOGIN", "") == "1",
         },
     }
     providers = llm_cfg.get("providers") or [llm_cfg.get("provider", "api")]

@@ -22,6 +22,12 @@ on:
         default: ''
         type: choice
         options: ['', 'trading', 'weekend']
+      force_login:
+        description: '强制云端账号密码登录（忽略 storage_state）'
+        required: false
+        default: '0'
+        type: choice
+        options: ['0', '1']
 
 permissions:
   contents: write      # 需要写 release 上传视频
@@ -102,6 +108,7 @@ jobs:
           DEEPSEEK_PASSWORD: ${{ secrets.DEEPSEEK_PASSWORD }}
           TEMPORAM_API_KEY: ${{ secrets.TEMPORAM_API_KEY }}
           TEMPORAM_EMAIL: ${{ secrets.TEMPORAM_EMAIL }}
+          DEEPSEEK_FORCE_LOGIN: ${{ github.event.inputs.force_login || '0' }}
           INPUT_SLOT: ${{ github.event.inputs.slot }}
           INPUT_MODE: ${{ github.event.inputs.mode }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
