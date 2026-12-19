@@ -92,20 +92,32 @@ def register() -> dict:
     cfg = account["config"]
     peer = cfg["peers"][0]
     addresses = cfg["interface"]["addresses"]
-    # Cloudflare 返回格式有两种：字符串列表 ["10.0.0.2/32"] 或对象列表 [{"address": "..."}]。
-    # 之前只按对象处理，遇到字符串列表就报 "string indices must be integers"。
-    addrs = [a if isinstance(a, str) else a.get("address", "") for a in addresses]
-    v4 = next((a for a in addrs if a and ":" not in a), None)
-    v6 = next((a for a in addrs if a and ":" in a), None)
+    # Cloudflare reg 接口实测返回结构（2026-12）：
+    #   interface.addresses = {"v4": "10.x.x.x/32", "v6": "fd00::/128"}
+    #   peers[0] = {"public_key": "...", "endpoint": {"host": "engage.cloudflareclient.com:2408",
+    #               "v4": "162.159.192.4:0", "v6": "...", "ports": [2408,500,1701,4500]}}
+    # 兼容三种格式：dict{v4,v6} / 字符串列表 / 对象列表。
+    if isinstance(addresses, dict):
+        v4 = addresses.get("v4")
+        v6 = addresses.get("v6")
+    else:
+        addrs = [a if isinstance(a, str) else a.get("address", "") for a in addresses]
+        v4 = next((a for a in addrs if a and ":" not in a), None)
+        v6 = next((a for a in addrs if a and ":" in a), None)
     if not v4:
         raise RuntimeError(f"未拿到 WARP IPv4 地址：{addresses}")
 
     pub_key = peer.get("public_key") or peer.get("publicKey")
     endpoint = peer.get("endpoint") or peer.get("server")
+    if isinstance(endpoint, dict):
+        endpoint = endpoint.get("host") or endpoint.get("v4")
     if not pub_key or not endpoint:
         raise RuntimeError(f"WARP peer 结构异常：{list(peer.keys())}")
+    # 去掉 endpoint 尾部的 :0（Cloudflare 对 v4/v6 字段会带，host 字段一般已是正确的 2408）
+    if endpoint.endswith(":0"):
+        endpoint = endpoint[:-2] + ":2408"
 
-    print(f"[warp] 注册结构 OK: addresses={addrs} peer_keys={list(peer.keys())}", flush=True)
+    print(f"[warp] 注册结构 OK: v4={v4} endpoint={endpoint}", flush=True)
     return {
         "private_key": priv,
         "public_key": pub_key,
@@ -117,7 +129,7 @@ def register() -> dict:
     }
 
 
-def write_config(info: dict, path: str = "/etc/wireguard/warp.conf") -> None:
+def write_config(info: dict, path: str = "warp.conf") -> None:
     address = info["v4"] + (f", {info['v6']}" if info["v6"] else "")
     conf = f"""[Interface]
 PrivateKey = {info['private_key']}
