@@ -48,7 +48,7 @@ deepseek_web:
     votes: 5                        # 每次识别调用几次取众数坐标（抗单次误判）
     retries: 3
     timeout: 90
-    max_attempts: 5
+    max_attempts: 6
   # 邮箱验证码自动读取：DeepSeek 在 GitHub Actions 机房 IP 下可能触发「验证账号」
   # 用 Temporam 官方 API 读取自己邮箱里 DeepSeek 发来的验证码（凭据走环境变量/Secrets）
   email_verification:
