@@ -87,11 +87,17 @@ jobs:
           sudo mkdir -p /etc/wireguard
           sudo cp warp.conf /etc/wireguard/warp.conf
           sudo chmod 600 /etc/wireguard/warp.conf
-          sudo wg-quick up warp
+          if ! timeout 60 sudo wg-quick up warp; then
+            echo "wg-quick 启动超时/失败，本轮不启用代理"
+            echo "warp_enabled=0" >> $GITHUB_OUTPUT
+            exit 0
+          fi
           sleep 5
-          NEW_IP=$(curl -s --max-time 15 https://api.ipify.org || echo unknown)
+          # 出口复核用 timeout 兜底：WARP 刚起来时 DNS/路由可能未就绪，避免 curl 挂死整个 job
+          NEW_IP=$(timeout 40 curl -s --connect-timeout 8 --max-time 15 https://api.ipify.org || echo unknown)
           echo "WARP 出口 IP: $NEW_IP"
-          echo "出口归属: $(curl -s --max-time 15 https://ipinfo.io/$NEW_IP/org || echo unknown)"
+          ORG=$(timeout 40 curl -s --connect-timeout 8 --max-time 15 https://ipinfo.io/$NEW_IP/org || echo unknown)
+          echo "出口归属: $ORG"
           echo "warp_enabled=1" >> $GITHUB_OUTPUT
 
       - name: 安装 Playwright 浏览器

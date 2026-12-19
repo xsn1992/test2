@@ -131,10 +131,10 @@ def register() -> dict:
 
 def write_config(info: dict, path: str = "warp.conf") -> None:
     address = info["v4"] + (f", {info['v6']}" if info["v6"] else "")
+    # 不覆盖 DNS：GitHub Actions 下强制 1.1.1.1 会让后续 curl 的 DNS 解析挂起
     conf = f"""[Interface]
 PrivateKey = {info['private_key']}
 Address = {address}
-DNS = 1.1.1.1
 
 [Peer]
 PublicKey = {info['public_key']}
