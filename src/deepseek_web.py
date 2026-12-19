@@ -160,35 +160,46 @@ class DeepSeekWeb:
         DeepSeekWeb._pause(120, 400)
 
     @staticmethod
-    def _human_type(loc, text: str) -> None:
+    def _human_type(loc, text: str, simple_fill: bool = False) -> None:
         """整段输入：真人处理上千字长提示词通常是一次性粘贴（Ctrl+V），不是逐字敲。
 
         逐字 press_sequentially + sleep 会让 1400 字耗时 140+ 秒（实测），
         是「手动 2 分钟 vs 自动 6 分钟」的主要差距来源。这里改成 fill 一次性
         填入（触发 input 事件，DeepSeek 能识别），前后加轻微拟人停顿即可。
+
+        simple_fill=True（密码/邮箱等短文本）：直接 fill，不用剪贴板粘贴。
+        实测 WARP 出口下 navigator.clipboard.writeText 被拒但旧逻辑仍标记 pasted=True，
+        导致密码框没填进去（视觉诊断「密码框为空」）。短文本本就不需要拟人粘贴。
         """
         try:
             loc.click()
-            # 先清空，再整段填入；fill 会派发 input 事件，React 受控组件可正常响应
             loc.fill("")
             page = loc.page
-            # 模拟真人粘贴：写入剪贴板后 Ctrl+V（可选，失败就退回 fill）
-            pasted = False
-            try:
-                page.evaluate(
-                    "t => navigator.clipboard.writeText(t).catch(()=>{})", text
-                )
-                loc.press("ControlOrMeta+V")
-                pasted = True
-            except Exception:  # noqa: BLE001
-                pass
-            if not pasted:
+            if simple_fill:
                 loc.fill(text)
-            # 确认内容真的进去了，没有则强制 fill
+            else:
+                pasted = False
+                try:
+                    # writeText 返回 Promise，必须 await 结果；失败要能被发现
+                    ok = page.evaluate(
+                        """async t => {
+                            try { await navigator.clipboard.writeText(t); return true; }
+                            catch (e) { return false; }
+                        }""",
+                        text,
+                    )
+                    if ok:
+                        loc.press("ControlOrMeta+V")
+                        pasted = True
+                except Exception:  # noqa: BLE001
+                    pass
+                if not pasted:
+                    loc.fill(text)
+            # 确认内容真的进去了：用 input_value 而非 inner_text（input 的 inner_text 恒为空）
             DeepSeekWeb._pause(300, 700)
             try:
-                cur = loc.inner_text() or loc.input_value()
-                if len(cur or "") < len(text) * 0.5:
+                cur = loc.input_value()
+                if len(cur or "") < len(text) * 0.9:
                     loc.fill(text)
             except Exception:  # noqa: BLE001
                 loc.fill(text)
@@ -713,9 +724,16 @@ class DeepSeekWeb:
             shot = self._shot(page, "deepseek_login_form_not_found")
             raise DeepSeekWebError(f"未找到登录表单（截图：{shot}）")
 
-        self._human_type(email_box, self.email)
+        # 邮箱/密码是短文本，直接 fill（不要剪贴板粘贴，WARP/HTTPS 下剪贴板 API 会失败）
+        self._human_type(email_box, self.email, simple_fill=True)
         self._pause(250, 700)
-        self._human_type(pass_box, self.password)
+        self._human_type(pass_box, self.password, simple_fill=True)
+        # 提交前再确认密码真的填进去了，没有就补 fill
+        try:
+            if len(pass_box.input_value() or "") < len(self.password):
+                pass_box.fill(self.password)
+        except Exception:  # noqa: BLE001
+            pass
         page.wait_for_timeout(random.randint(400, 900))
 
         submit = self._first_button(page, ["登录", "登 录", "Log in"], timeout=4000, index=-1)
