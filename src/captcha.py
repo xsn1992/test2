@@ -495,6 +495,10 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
             "E 规律破坏「破坏行排列规律」「不符合规律」：找出唯一破坏规律的元素，"
             "返回 {\"type\":\"click\",\"x\":x,\"y\":y}\n"
             "F 单点目标：返回 {\"type\":\"click\",\"x\":x,\"y\":y}\n"
+            "G 示例图多选「识别示例图片中所有可见的内容」：右上角是示例小图，"
+            "3×3 网格里只选包含示例图中出现过的物体的格子（示例图有汽车/猫/小鸭，"
+            "就只选含这些物体的格子），绝对不要全选；返回所有匹配格子的中心 "
+            "{\"type\":\"clicks\",\"points\":[[x,y],...]}\n"
             f"所有坐标是相对这张 {iw}x{ih} 截图的像素值。只返回 JSON，不要解释。"
         )
         action = _vision_action(img, prompt, cfg)
@@ -521,12 +525,23 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
             for px, py in abs_pts:
                 page.mouse.click(px, py)
                 page.wait_for_timeout(random.randint(150, 350))
-            submit = _first(page, ["text=验证", "text=检查", "text=确认", "text=提交"], timeout=1500)
-            if submit is not None:
+            # 选完图片后 hCaptcha 的按钮会从「跳过」变成「下一个」，再点「验证」。
+            # 之前只找「验证/确认/提交」，没点「下一个」，选对了也过不了。
+            for _ in range(2):
+                submit = _first(
+                    page,
+                    ["text=下一个", "text=下一步", "text=验证", "text=检查", "text=确认", "text=提交"],
+                    timeout=1500,
+                )
+                if submit is None:
+                    break
                 try:
                     submit.click()
                 except Exception:  # noqa: BLE001
                     pass
+                page.wait_for_timeout(1500)
+                if find_hcaptcha_frame(page) is None:
+                    break
         else:  # click
             cx, cy = action["x"] + off_x, action["y"] + off_y
             log.info("hCaptcha 点击 (%.0f,%.0f)", cx, cy)
