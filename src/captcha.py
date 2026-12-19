@@ -80,7 +80,14 @@ def find_hcaptcha_frame(page):
 
 
 def has_hcaptcha(page) -> bool:
-    return find_hcaptcha_frame(page) is not None
+    """hCaptcha 是否仍在显示。
+
+    注意：hCaptcha 通过后 challenge iframe 可能以 display:none 形式留在 DOM，
+    只看 frame 是否存在会误判为「仍存在」；这里要求 challenge iframe 同时可见。
+    """
+    if find_hcaptcha_frame(page) is None:
+        return False
+    return _hcaptcha_visible_box(page) is not None
 
 
 def is_email_verify_dialog(page) -> bool:
@@ -253,27 +260,36 @@ def _detect_grid_layout(img) -> dict | None:
     H, W = arr.shape[:2]
     R, G, B = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
 
-    white = (R > 235) & (G > 235) & (B > 235)
-    # 卡片内部 x 范围：白色占比高的列（排除灰色外边框）
-    col_white = white.mean(axis=0)
-    card_cols = np.where(col_white > 0.2)[0]
-    if len(card_cols) == 0:
-        return None
-    cx0, cx1 = int(card_cols.min()), int(card_cols.max())
+    # 浅色/白色间隙：低饱和 + 较亮。阈值放宽以兼容 hCaptcha 淡入动画时被整体压暗的截图
+    mx = np.maximum(np.maximum(R, G), B)
+    mn = np.minimum(np.minimum(R, G), B)
+    white = ((mx - mn) < 35) & (((R + G + B) / 3) > 170)
+    # 卡片范围：crop 是 iframe box 四周留 10px，内缩 8px 即卡片内部（不依赖亮度检测）
+    inset = min(8, W // 20)
+    cx0, cx1 = inset, W - 1 - inset
 
-    # 青色横幅：0,131,143 附近
-    teal = (R < 90) & (G > 90) & (G < 190) & (B > 100) & (B < 200) & (abs(G - B) < 40)
+    # 青色横幅：取顶部第一段连续青色行（避免把底部青色「检查」按钮也算进横幅）
+    teal = (R < 100) & (G > 90) & (G < 200) & (B > 100) & (B < 210) & (abs(G - B) < 45)
     teal_row = teal[:, cx0:cx1 + 1].mean(axis=1)
-    banner_rows = np.where(teal_row > 0.25)[0]
-    if len(banner_rows) == 0:
+    banner = None
+    start = None
+    for y, is_teal in enumerate(teal_row > 0.25):
+        if is_teal and start is None:
+            start = y
+        elif not is_teal and start is not None:
+            if y - start >= 30 and start < H * 0.35:
+                banner = (start, y - 1)
+                break
+            start = None
+    if banner is None:
         return None
-    by0, by1 = int(banner_rows.min()), int(banner_rows.max())
+    by0, by1 = banner
 
     # 示例图：横幅区域内非青色、非白色的大块（位于右侧）
     banner = arr[by0:by1 + 1, cx0:cx1 + 1]
     bR, bG, bB = banner[:, :, 0], banner[:, :, 1], banner[:, :, 2]
-    b_teal = (bR < 90) & (bG > 90) & (bG < 190) & (bB > 100) & (bB < 200) & (abs(bG - bB) < 40)
-    b_white = (bR > 225) & (bG > 225) & (bB > 225)
+    b_teal = (bR < 100) & (bG > 90) & (bG < 200) & (bB > 100) & (bB < 210) & (abs(bG - bB) < 45)
+    b_white = (bR > 205) & (bG > 205) & (bB > 205)
     photo = (~b_teal) & (~b_white)
     photo_col = photo.mean(axis=0)
     ex_cols = np.where(photo_col > 0.55)[0]
@@ -293,7 +309,7 @@ def _detect_grid_layout(img) -> dict | None:
     row_gap = region.mean(axis=1) > 0.88
     col_gap = region.mean(axis=0) > 0.88
 
-    def segs(gap, min_len=70, max_len=160):
+    def segs(gap, min_len=55, max_len=200):
         out = []
         start = None
         for i, g in enumerate(gap):
@@ -505,6 +521,22 @@ def _click_submit(page) -> bool:
     return False
 
 
+def _wait_hcaptcha_gone(page, timeout_ms: int = 8000) -> bool:
+    """等待 hCaptcha 窗口消失（通过后 iframe 会隐藏或移除）。连续 3 次不可见才算消失。"""
+    waited = 0
+    hidden_streak = 0
+    while waited < timeout_ms:
+        page.wait_for_timeout(700)
+        waited += 700
+        if has_hcaptcha(page):
+            hidden_streak = 0
+        else:
+            hidden_streak += 1
+            if hidden_streak >= 3:
+                return True
+    return False
+
+
 def _human_drag(page, x1, y1, x2, y2):
     """真人式拖拽：分段移动 + 随机停顿，模仿人手轨迹。"""
     page.mouse.move(x1, y1)
@@ -703,8 +735,8 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
     max_attempts = int(cfg.get("max_attempts", 5))
 
     for attempt in range(1, max_attempts + 1):
-        if find_hcaptcha_frame(page) is None:
-            log.info("hCaptcha 已消失，视为通过")
+        if not has_hcaptcha(page):
+            log.info("hCaptcha 已消失/隐藏，视为通过")
             return True
 
         # 等题目 iframe 真正渲染出来（有时 frame 存在但画面还没出现）
@@ -715,9 +747,15 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
                 break
             page.wait_for_timeout(800)
         if not hbox:
+            if not has_hcaptcha(page):
+                log.info("hCaptcha iframe 已隐藏，视为通过")
+                return True
             log.warning("未找到可见的 hCaptcha 题目窗口（%d/%d），等待后重试", attempt, max_attempts)
             page.wait_for_timeout(1500)
             continue
+
+        # 等淡入动画和图块加载完成，避免截到半透明/空白图块（实测会导致误判）
+        page.wait_for_timeout(1800)
 
         W = page.viewport_size["width"] if page.viewport_size else 1440
         H = page.viewport_size["height"] if page.viewport_size else 900
@@ -763,13 +801,12 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
                         page.mouse.click(px, py)
                         page.wait_for_timeout(random.randint(180, 380))
                     _click_submit(page)
-                    page.wait_for_timeout(2500)
-                    if find_hcaptcha_frame(page) is None:
+                    if _wait_hcaptcha_gone(page):
                         log.info("hCaptcha 通过（第 %d 次尝试，网格题型）", attempt)
                         return True
                     log.info("hCaptcha 网格题型已提交，继续识别下一页/重试当前页（第 %d/%d 轮）",
                              attempt, max_attempts)
-                    page.wait_for_timeout(1200)
+                    page.wait_for_timeout(1000)
                     continue
                 log.warning("hCaptcha 网格题型未识别出目标格（%d/%d），重试当前页", attempt, max_attempts)
                 page.wait_for_timeout(1500)
@@ -796,6 +833,10 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
             "示例图里没有的物体一律不选。匹配的格子通常只有 1~3 个，"
             "绝对不允许把网格全选；返回所有匹配格子的中心 "
             "{\"type\":\"clicks\",\"points\":[[x,y],...]}\n"
+            "H 条件多选/数量点选「选出两座最矮的塔」「找出最高的两个」「点击X个…」："
+            "图中是多个同类物体，按题目要求逐个比较（高度/大小/颜色等），"
+            "题目说几个就返回几个点，每个点落在对应物体中心，"
+            "返回 {\"type\":\"clicks\",\"points\":[[x,y],...]}\n"
             f"所有坐标是相对这张 {iw}x{ih} 截图的像素值。只返回 JSON，不要解释。"
         )
         action = _vision_action(img, prompt, cfg)
@@ -835,15 +876,14 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
             log.info("hCaptcha 点击 (%.0f,%.0f)", cx, cy)
             page.mouse.click(cx, cy)
 
-        page.wait_for_timeout(2000)
-        if find_hcaptcha_frame(page) is None:
+        if _wait_hcaptcha_gone(page):
             log.info("hCaptcha 通过（第 %d 次尝试，%s）", attempt, action["type"] if action else "无操作")
             return True
 
         # 仍存在：如果第一页答对，这里就是第二页；如果答错，就重试当前页。
         # 不刷新，下一轮直接识别当前显示的题目，保证两页验证能连续做完。
         log.info("hCaptcha 仍存在，继续识别下一页/重试当前页（第 %d/%d 轮）", attempt, max_attempts)
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(1000)
 
     raise CaptchaError(f"hCaptcha 尝试 {max_attempts} 次仍未通过，截图见 {outdir}")
 

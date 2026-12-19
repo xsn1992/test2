@@ -472,16 +472,19 @@ class DeepSeekWeb:
 
         page.on("response", _on_resp)
 
-        # 1) 点「发送验证码」（真人式）
-        send = self._first_button(page, ["发送验证码", "获取验证码", "重新发送"], timeout=4000)
-        if send is not None:
-            log.info("点击「发送验证码」")
+        # 1) 点「发送验证码」（真人式）→ 先过 hCaptcha → 检查是否发送失败，失败重试一次
+        from src.captcha import has_hcaptcha, solve_hcaptcha, CaptchaError
+
+        for send_attempt in (1, 2):
+            send = self._first_button(page, ["发送验证码", "获取验证码", "重新发送"], timeout=4000)
+            if send is None:
+                log.warning("未找到「发送验证码」按钮，跳过发送")
+                break
+            log.info("点击「发送验证码」（第 %d 次）", send_attempt)
             self._human_click(page, send)
             page.wait_for_timeout(1500)
 
             # === 关键顺序：先过 hCaptcha，DeepSeek 才会真正发邮件 ===
-            from src.captcha import has_hcaptcha, solve_hcaptcha, CaptchaError
-
             # hCaptcha 异步弹出，最多等 8 秒
             for _ in range(8):
                 if has_hcaptcha(page):
@@ -496,15 +499,30 @@ class DeepSeekWeb:
                 try:
                     solve_hcaptcha(page, cfg, screenshot_dir=str(self.screenshot_dir))
                     log.info("hCaptcha 已通过，等待邮件发出")
-                    page.wait_for_timeout(2500)
+                    page.wait_for_timeout(3000)
                 except CaptchaError as exc:
                     shot = self._shot(page, "hcaptcha_failed")
                     raise DeepSeekWebError(f"hCaptcha 未通过，邮件无法发出：{exc}（截图：{shot}）") from exc
             else:
                 log.warning("点发送后未检测到 hCaptcha，检查是否为其他拦截")
+
             log.info("发送阶段接口：%s", send_events[-6:] if send_events else "（无）")
             # 重置起始时间：hCaptcha 通过后邮件才发出
             started = time.time()
+
+            body_text = ""
+            try:
+                body_text = page.locator("body").inner_text(timeout=2500)
+            except Exception:  # noqa: BLE001
+                pass
+            if "验证码发送失败" in body_text and send_attempt == 1:
+                log.warning("页面提示「验证码发送失败，请重试」，重新发起一次发送流程")
+                page.wait_for_timeout(2000)
+                continue
+            if "验证码发送失败" in body_text:
+                shot = self._shot(page, "deepseek_send_code_failed")
+                raise DeepSeekWebError(f"DeepSeek 提示验证码发送失败（已重试）：（截图：{shot}）")
+            break
 
         # 2) 轮询 Temporam 邮箱读取验证码
         timeout = int(self.email_verify_cfg.get("timeout", 120))
