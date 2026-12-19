@@ -164,6 +164,9 @@ def main() -> int:
                 "date": date_str,
                 "slot": slot,
                 "label": label,
+                "answer_provider": payload.get("answer_provider", "unknown"),
+                "answer_source": payload.get("answer_source", "unknown"),
+                "answer_chars": payload.get("answer_chars", 0),
                 "count": len(changes),
                 "changes": changes,
             },
@@ -192,6 +195,12 @@ def main() -> int:
         f"# {label} · {date_str}",
         "",
         f"**标题**：{payload.get('headline', '')}",
+        "",
+        (
+            f"**回答来源**：{payload.get('answer_provider', 'unknown')} "
+            f"({payload.get('answer_source', 'unknown')}) · "
+            f"{payload.get('answer_chars', 0)} 字"
+        ),
         "",
     ]
     if payload.get("highlights"):
@@ -257,7 +266,10 @@ def main() -> int:
         return 0
 
     title = f"{label} · {date_str}"
-    lines = [f"【{payload.get('headline', '')}】"]
+    lines = [
+        f"【{payload.get('headline', '')}】",
+        f"来源：{payload.get('answer_provider', 'unknown')} / {payload.get('answer_source', 'unknown')}",
+    ]
     for sec in payload.get("sections", [])[:2]:
         lines.append(f"· {sec.get('title', '')}：{sec.get('content', '')[:60]}…")
     lines.append("")

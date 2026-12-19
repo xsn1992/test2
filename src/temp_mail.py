@@ -47,7 +47,15 @@ class MailItem:
 def _headers(api_key: str) -> dict:
     if not api_key:
         raise TempMailError("缺少 TEMPORAM_API_KEY（Temporam API key）")
-    return {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+    # Cloudflare 会拦截无 User-Agent 的请求（Error 1010），必须带浏览器 UA
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+    }
 
 
 def _get(path: str, api_key: str, params: dict | None = None, timeout: int = 30) -> dict:

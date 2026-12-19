@@ -550,27 +550,20 @@ class DeepSeekWeb:
           4. 兜底：body 文本含明显登录引导词 → 未登录
         带有效 storage_state 时第 3 条命中，直接跳过所有验证码环节。
         """
-        url = (page.url or "").lower()
-        if "sign_in" in url or "/login" in url or "passport" in url:
-            return False
-
-        # 找输入框：已登录的核心标志
-        box = self._first(page, self.sel["input"], timeout=6000)
-        if box is not None:
-            return True
-
-        # 没输入框但有明显登录按钮 → 未登录
-        if self._first(page, self.sel["login"], timeout=1500) is not None:
-            return False
-
-        # 兜底读 body
-        try:
-            body = page.locator("body").inner_text(timeout=3000)
-        except Exception:  # noqa: BLE001
-            return False
-        for kw in ("登录/注册", "立即登录", "登录后使用", "请先登录"):
-            if kw in body:
+        # 输入框是「已登录」的核心标志。页面刚加载时可能还没渲染完，
+        # 多等几轮再判，避免把有效登录态误判为未登录（误判会触发账号密码登录→验证码）。
+        for _ in range(4):
+            box = self._first(page, self.sel["input"], timeout=4000)
+            if box is not None:
+                return True
+            # 有明确的登录按钮且无输入框，再结合 URL 判定
+            url = (page.url or "").lower()
+            on_login_page = any(k in url for k in ("sign_in", "/login", "passport"))
+            has_login_btn = self._first(page, self.sel["login"], timeout=1200) is not None
+            if on_login_page and has_login_btn:
                 return False
+            page.wait_for_timeout(1500)
+
         return False
 
     def _accept_cookies(self, page) -> None:

@@ -242,8 +242,13 @@ def _run_one(provider: str, cfg: dict, messages: list[dict]) -> dict:
         content = ask(cfg, messages)
         try:
             result = _parse_response(content)
-            log.info("[%s] 解析成功：%d 段，headline=%s",
-                     provider, len(result["sections"]), result["headline"][:20])
+            # 明确标记回答来源，避免以后把网页回答和 API 回退回答混在一起。
+            result["answer_provider"] = provider
+            result["answer_source"] = "web_page" if provider == "deepseek_web" else "api"
+            result["answer_chars"] = len(content)
+            log.info("[%s] 解析成功：%d 段，headline=%s，来源=%s，字数=%d",
+                     provider, len(result["sections"]), result["headline"][:20],
+                     result["answer_source"], result["answer_chars"])
             return result
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
@@ -295,6 +300,9 @@ def analyze(
         raise LLMError("所有 provider 均失败：" + " | ".join(errors))
 
     result.setdefault("highlights", [])
+    result.setdefault("answer_provider", "unknown")
+    result.setdefault("answer_source", "unknown")
+    result.setdefault("answer_chars", 0)
     result.setdefault(
         "disclaimer",
         "以上内容仅为公开市场信息梳理与知识分享，不构成任何投资建议。市场有风险，投资需谨慎。",
