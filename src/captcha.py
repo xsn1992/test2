@@ -241,6 +241,270 @@ def _vision_action(img_bytes: bytes, prompt: str, cfg: dict) -> dict | None:
     return out
 
 
+def _detect_grid_layout(img) -> dict | None:
+    """检测 hCaptcha「示例图 + 网格多选」布局。
+
+    返回 {"example": (x0,y0,x1,y1), "boxes": [(x0,y0,x1,y1),...], "cols": n}，
+    坐标均相对传入的裁剪图。识别不到返回 None。
+    """
+    import numpy as np
+
+    arr = np.array(img.convert("RGB")).astype(int)
+    H, W = arr.shape[:2]
+    R, G, B = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+
+    white = (R > 235) & (G > 235) & (B > 235)
+    # 卡片内部 x 范围：白色占比高的列（排除灰色外边框）
+    col_white = white.mean(axis=0)
+    card_cols = np.where(col_white > 0.2)[0]
+    if len(card_cols) == 0:
+        return None
+    cx0, cx1 = int(card_cols.min()), int(card_cols.max())
+
+    # 青色横幅：0,131,143 附近
+    teal = (R < 90) & (G > 90) & (G < 190) & (B > 100) & (B < 200) & (abs(G - B) < 40)
+    teal_row = teal[:, cx0:cx1 + 1].mean(axis=1)
+    banner_rows = np.where(teal_row > 0.25)[0]
+    if len(banner_rows) == 0:
+        return None
+    by0, by1 = int(banner_rows.min()), int(banner_rows.max())
+
+    # 示例图：横幅区域内非青色、非白色的大块（位于右侧）
+    banner = arr[by0:by1 + 1, cx0:cx1 + 1]
+    bR, bG, bB = banner[:, :, 0], banner[:, :, 1], banner[:, :, 2]
+    b_teal = (bR < 90) & (bG > 90) & (bG < 190) & (bB > 100) & (bB < 200) & (abs(bG - bB) < 40)
+    b_white = (bR > 225) & (bG > 225) & (bB > 225)
+    photo = (~b_teal) & (~b_white)
+    photo_col = photo.mean(axis=0)
+    ex_cols = np.where(photo_col > 0.55)[0]
+    ex_box = None
+    if len(ex_cols) > 40:
+        splits = np.split(ex_cols, np.where(np.diff(ex_cols) > 3)[0] + 1)
+        block = max(splits, key=len)
+        ex_x0, ex_x1 = int(block.min()), int(block.max())
+        sub = photo[:, ex_x0:ex_x1 + 1]
+        ex_rows = np.where(sub.mean(axis=1) > 0.55)[0]
+        if len(ex_rows) > 40:
+            ex_box = (cx0 + ex_x0, by0 + int(ex_rows.min()), cx0 + ex_x1, by0 + int(ex_rows.max()))
+
+    # 网格区域：横幅下方，卡片内部；用白色间隙切分行列
+    gy_start = by1 + 3
+    region = white[gy_start:, cx0:cx1 + 1]
+    row_gap = region.mean(axis=1) > 0.88
+    col_gap = region.mean(axis=0) > 0.88
+
+    def segs(gap, min_len=70, max_len=160):
+        out = []
+        start = None
+        for i, g in enumerate(gap):
+            if not g and start is None:
+                start = i
+            elif g and start is not None:
+                if min_len <= i - start <= max_len:
+                    out.append((start, i - 1))
+                start = None
+        if start is not None and min_len <= len(gap) - start <= max_len:
+            out.append((start, len(gap) - 1))
+        return out
+
+    rows = segs(row_gap)
+    cols = segs(col_gap)
+    if len(rows) < 2 or len(cols) < 2:
+        return None
+    boxes = []
+    for r0, r1 in rows:
+        for c0, c1 in cols:
+            boxes.append((cx0 + c0, gy_start + r0, cx0 + c1, gy_start + r1))
+    if len(boxes) > 16:
+        return None
+    return {
+        "example": ex_box,
+        "boxes": boxes,
+        "cols": len(cols),
+        "rows": len(rows),
+        "card": (cx0, 0, cx1, H - 1),
+        "banner": (cx0, by0, cx1, by1),
+    }
+
+
+def _parse_cells(content: str) -> list[int] | None:
+    """解析模型返回的格子编号：{"cells":[3,6]}。"""
+    text = re.sub(r"^```(?:json)?\s*", "", (content or "").strip())
+    text = re.sub(r"\s*```$", "", text)
+    obj = None
+    try:
+        obj = json.loads(text)
+    except Exception:  # noqa: BLE001
+        m = re.search(r"\{.*\}", text, re.S)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+            except Exception:  # noqa: BLE001
+                obj = None
+    vals = None
+    if isinstance(obj, dict):
+        vals = obj.get("cells")
+    if not isinstance(vals, list):
+        m = re.search(r'"cells"\s*:\s*\[([^\]]*)\]', text)
+        if m:
+            vals = re.findall(r"\d+", m.group(1))
+    if not isinstance(vals, list):
+        return None
+    out = []
+    for v in vals:
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            continue
+        if n >= 1 and n not in out:
+            out.append(n)
+    return out
+
+
+def _solve_grid(img, cfg: dict, outdir: Path, attempt: int,
+                off_x: int, off_y: int, lay: dict) -> list[tuple[float, float]] | None:
+    """网格类题型通用解法：每格切割放大并编号，让模型只返回格子编号。
+
+    - 有示例图（题型 G「识别示例图片中所有可见的内容」）：左侧放示例图，右侧编号格。
+    - 无示例图（找不同 / 点击所有包含X / 极值单选等）：顶部放题目横幅，下方编号格。
+    实测整图直接让模型给坐标会把小狗误认成猫且坐标漂移；切割放大编号后 5/5 稳定。
+    返回选中格子中心的页面绝对坐标列表；失败返回 None。
+    """
+    import concurrent.futures
+
+    from PIL import Image, ImageDraw
+
+    boxes = lay["boxes"]
+    cols = lay["cols"]
+    has_example = bool(lay.get("example"))
+    cell = 150
+    pad = 12
+    nrows = (len(boxes) + cols - 1) // cols
+    sheet_w = 260 + cols * (cell + pad) + pad
+
+    if has_example:
+        sheet_h = max(260, nrows * (cell + pad) + pad)
+        sheet = Image.new("RGB", (sheet_w, sheet_h), "white")
+        ex = img.crop(lay["example"]).resize((230, 230), Image.LANCZOS)
+        sheet.paste(ex, (10, 10))
+        d = ImageDraw.Draw(sheet)
+        d.text((10, 245), "EXAMPLE", fill="black")
+        grid_x, grid_y0 = 260, pad
+        prompt = (
+            "这是一张对比图。左边大图 EXAMPLE 是示例图片，右边是编号 1~%d 的候选图片格"
+            "（每格左上角有红色数字编号）。请先看清 EXAMPLE 里有哪些物体，再逐格判断："
+            "哪些编号的候选格中出现了 EXAMPLE 里的任意一种物体？"
+            "只返回 JSON：{\"cells\":[编号,...]}。没有匹配就返回空数组。只返回 JSON，不要解释。"
+            % len(boxes)
+        )
+    else:
+        banner = img.crop(lay["banner"])
+        bw = sheet_w - 20
+        bh = min(140, max(60, int(banner.height * bw / max(1, banner.width))))
+        banner = banner.resize((bw, bh), Image.LANCZOS)
+        sheet_h = bh + 20 + nrows * (cell + pad) + pad
+        sheet = Image.new("RGB", (sheet_w, sheet_h), "white")
+        sheet.paste(banner, (10, 10))
+        d = ImageDraw.Draw(sheet)
+        grid_x, grid_y0 = 10, bh + 25
+        prompt = (
+            "图片顶部是 hCaptcha 的中文题目要求，下方是编号 1~%d 的候选图片格"
+            "（每格左上角有红色数字编号）。请严格按题目要求逐格判断，"
+            "返回符合要求的格子编号 JSON：{\"cells\":[编号,...]}。"
+            "如果题目只要求选一个（如找不同、最小/最大），cells 只放一个编号；"
+            "如果要求点击所有符合条件的图片，放全部符合条件的编号。"
+            "不要把不符合的格子选上，也不要全选。只返回 JSON，不要解释。"
+            % len(boxes)
+        )
+
+    for idx, b in enumerate(boxes):
+        cimg = img.crop(b).resize((cell, cell), Image.LANCZOS)
+        r, c = idx // cols, idx % cols
+        x = grid_x + c * (cell + pad)
+        y = grid_y0 + r * (cell + pad)
+        sheet.paste(cimg, (x, y))
+        d.rectangle((x, y, x + 36, y + 30), fill="white", outline="red")
+        d.text((x + 12, y + 8), str(idx + 1), fill="red")
+    tag = "example_match" if has_example else "grid_match"
+    sheet_path = outdir / f"{tag}_{int(time.time())}_{attempt}.png"
+    sheet.save(str(sheet_path))
+
+    b64 = base64.b64encode(sheet_path.read_bytes()).decode()
+    api_key = cfg.get("api_key", "")
+    base_url = (cfg.get("base_url") or "https://developer.amd.com.cn/radeon/api/v1").rstrip("/")
+    if not api_key:
+        return None
+    model = cfg.get("model") or "DeepSeek-V4.1-Flash"
+
+    def one(_):
+        try:
+            r = requests.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                    ]}],
+                    "temperature": 0, "max_tokens": 120,
+                },
+                timeout=int(cfg.get("timeout", 90)),
+            )
+            cells = _parse_cells(r.json()["choices"][0]["message"]["content"])
+            if not cells:
+                return []
+            cells = [c for c in cells if 1 <= c <= len(boxes)]
+            # 过滤掉明显异常的全选/越界结果
+            if len(cells) > max(4, len(boxes) // 2):
+                return None
+            return cells
+        except Exception as exc:  # noqa: BLE001
+            log.warning("网格题型投票失败：%s", exc)
+            return None
+
+    votes_n = int(cfg.get("votes", 5))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(votes_n, 5)) as ex_:
+        results = [c for c in ex_.map(one, range(votes_n)) if c is not None]
+    if not results:
+        return None
+    from collections import Counter
+
+    counter = Counter(c for cells in results for c in cells)
+    threshold = max(2, votes_n // 2 + 1)
+    picked = sorted(c for c, n in counter.items() if n >= threshold)
+    log.info("hCaptcha 网格题型（%s）：%d 个有效投票=%s，票数=%s，选中格子=%s",
+             "示例图多选" if has_example else "题目指令", len(results), results,
+             dict(counter), picked)
+    if not picked:
+        return None
+    pts = []
+    for n in picked:
+        b = boxes[n - 1]
+        cx = (b[0] + b[2]) / 2 + off_x
+        cy = (b[1] + b[3]) / 2 + off_y
+        pts.append((cx, cy))
+    return pts
+
+
+def _click_submit(page) -> bool:
+    """点击 hCaptcha 的「下一个/验证」按钮（按钮在 challenge iframe 内部）。"""
+    frame = find_hcaptcha_frame(page)
+    scopes = [frame, page] if frame is not None else [page]
+    keys = ["text=下一个", "text=下一步", "text=验证", "text=检查", "text=确认", "text=提交"]
+    for scope in scopes:
+        loc = _first(scope, keys, timeout=1200)
+        if loc is not None:
+            try:
+                loc.click()
+                log.info("hCaptcha 已点击提交/下一页按钮")
+                return True
+            except Exception:  # noqa: BLE001
+                continue
+    log.warning("hCaptcha 未找到提交/下一页按钮")
+    return False
+
+
 def _human_drag(page, x1, y1, x2, y2):
     """真人式拖拽：分段移动 + 随机停顿，模仿人手轨迹。"""
     page.mouse.move(x1, y1)
@@ -479,6 +743,38 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
         off_x, off_y = cx0, cy0
         log.info("hCaptcha 题目窗口 box=%s，裁剪=%dx%d 偏移=(%d,%d)", hbox, iw, ih, off_x, off_y)
 
+        # 网格类题型（示例图多选 / 找不同 / 点击所有包含X / 极值单选等）统一走
+        # 「切割放大 + 编号」方案：实测整图坐标识别会把狗误认成猫且坐标漂移。
+        lay = None
+        try:
+            lay = _detect_grid_layout(crop)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("hCaptcha 布局检测异常：%s", exc)
+        if lay and len(lay.get("boxes", [])) >= 4:
+            square_ok = all(
+                0.7 <= (b[2] - b[0]) / max(1, b[3] - b[1]) <= 1.4
+                for b in lay["boxes"]
+            )
+            if square_ok:
+                pts = _solve_grid(crop, cfg, outdir, attempt, off_x, off_y, lay)
+                if pts:
+                    log.info("hCaptcha 网格题型点击 %s", pts)
+                    for px, py in pts:
+                        page.mouse.click(px, py)
+                        page.wait_for_timeout(random.randint(180, 380))
+                    _click_submit(page)
+                    page.wait_for_timeout(2500)
+                    if find_hcaptcha_frame(page) is None:
+                        log.info("hCaptcha 通过（第 %d 次尝试，网格题型）", attempt)
+                        return True
+                    log.info("hCaptcha 网格题型已提交，继续识别下一页/重试当前页（第 %d/%d 轮）",
+                             attempt, max_attempts)
+                    page.wait_for_timeout(1200)
+                    continue
+                log.warning("hCaptcha 网格题型未识别出目标格（%d/%d），重试当前页", attempt, max_attempts)
+                page.wait_for_timeout(1500)
+                continue
+
         prompt = (
             f"这是 hCaptcha 验证码窗口的截图，尺寸 {iw}x{ih}。"
             "请严格读出顶部横幅的中文题目，判断题型返回对应格式：\n"
@@ -495,15 +791,16 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
             "E 规律破坏「破坏行排列规律」「不符合规律」：找出唯一破坏规律的元素，"
             "返回 {\"type\":\"click\",\"x\":x,\"y\":y}\n"
             "F 单点目标：返回 {\"type\":\"click\",\"x\":x,\"y\":y}\n"
-            "G 示例图多选「识别示例图片中所有可见的内容」：右上角是示例小图，"
-            "3×3 网格里只选包含示例图中出现过的物体的格子（示例图有汽车/猫/小鸭，"
-            "就只选含这些物体的格子），绝对不要全选；返回所有匹配格子的中心 "
+            "G 示例图多选「识别示例图片中所有可见的内容」：右上角小图是示例图，下方网格是候选图。"
+            "先看清示例图里有哪些物体，再逐格判断：候选格只要出现其中任意一种物体就选中；"
+            "示例图里没有的物体一律不选。匹配的格子通常只有 1~3 个，"
+            "绝对不允许把网格全选；返回所有匹配格子的中心 "
             "{\"type\":\"clicks\",\"points\":[[x,y],...]}\n"
             f"所有坐标是相对这张 {iw}x{ih} 截图的像素值。只返回 JSON，不要解释。"
         )
         action = _vision_action(img, prompt, cfg)
         if action is None:
-            log.warning("hCaptcha 未识别到操作（%d/%d），换题重试", attempt, max_attempts)
+            log.warning("hCaptcha 未识别到操作（%d/%d），重试当前页", attempt, max_attempts)
         elif action["type"] == "drag":
             # 优先用「形状对比图匹配」精确定位终点（实测比整图数六边形可靠得多）
             drag_pts = None
@@ -520,28 +817,19 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
             log.info("hCaptcha 拖拽 (%.0f,%.0f)->(%.0f,%.0f)", x1, y1, x2, y2)
             _human_drag(page, x1, y1, x2, y2)
         elif action["type"] == "clicks":
-            abs_pts = [(px + off_x, py + off_y) for px, py in action["points"]]
-            log.info("hCaptcha 多点 %s", abs_pts)
-            for px, py in abs_pts:
-                page.mouse.click(px, py)
-                page.wait_for_timeout(random.randint(150, 350))
-            # 选完图片后 hCaptcha 的按钮会从「跳过」变成「下一个」，再点「验证」。
-            # 之前只找「验证/确认/提交」，没点「下一个」，选对了也过不了。
-            for _ in range(2):
-                submit = _first(
-                    page,
-                    ["text=下一个", "text=下一步", "text=验证", "text=检查", "text=确认", "text=提交"],
-                    timeout=1500,
-                )
-                if submit is None:
-                    break
-                try:
-                    submit.click()
-                except Exception:  # noqa: BLE001
-                    pass
-                page.wait_for_timeout(1500)
-                if find_hcaptcha_frame(page) is None:
-                    break
+            if len(action["points"]) >= 8:
+                # hCaptcha 不会要求把 9 个格子全选；这是模型把「所有可见内容」误读成「全选」。
+                log.warning("hCaptcha 多点结果疑似全选（%d 个点），拒绝执行，重试当前页", len(action["points"]))
+                action = None
+            else:
+                abs_pts = [(px + off_x, py + off_y) for px, py in action["points"]]
+                log.info("hCaptcha 多点 %s", abs_pts)
+                for px, py in abs_pts:
+                    page.mouse.click(px, py)
+                    page.wait_for_timeout(random.randint(150, 350))
+                # 只点一次「下一个/验证」：第一页点「下一个」会进入第二页，
+                # 第二页由外层循环继续识别，不能再盲点一次提交。
+                _click_submit(page)
         else:  # click
             cx, cy = action["x"] + off_x, action["y"] + off_y
             log.info("hCaptcha 点击 (%.0f,%.0f)", cx, cy)
@@ -552,13 +840,9 @@ def solve_hcaptcha(page, cfg: dict, screenshot_dir: str = "output") -> bool:
             log.info("hCaptcha 通过（第 %d 次尝试，%s）", attempt, action["type"] if action else "无操作")
             return True
 
-        log.warning("hCaptcha 未通过（%d/%d），换新题重试", attempt, max_attempts)
-        refresh = _first(page, REFRESH_SELECTORS, timeout=1000)
-        if refresh is not None:
-            try:
-                refresh.click()
-            except Exception:  # noqa: BLE001
-                pass
+        # 仍存在：如果第一页答对，这里就是第二页；如果答错，就重试当前页。
+        # 不刷新，下一轮直接识别当前显示的题目，保证两页验证能连续做完。
+        log.info("hCaptcha 仍存在，继续识别下一页/重试当前页（第 %d/%d 轮）", attempt, max_attempts)
         page.wait_for_timeout(1200)
 
     raise CaptchaError(f"hCaptcha 尝试 {max_attempts} 次仍未通过，截图见 {outdir}")
