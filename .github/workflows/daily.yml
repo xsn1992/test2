@@ -28,6 +28,12 @@ on:
         default: '0'
         type: choice
         options: ['0', '1']
+      use_warp:
+        description: '启用 Cloudflare WARP 免费代理换出口IP（规避机房IP风控）'
+        required: false
+        default: '0'
+        type: choice
+        options: ['0', '1']
 
 permissions:
   contents: write      # 需要写 release 上传视频
@@ -61,6 +67,26 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-noto-cjk
+
+      - name: 启用 Cloudflare WARP 换出口 IP（可选，规避机房 IP 风控）
+        if: runner.os == 'Linux' && (github.event.inputs.use_warp == '1' || vars.USE_WARP == '1')
+        id: warp
+        shell: bash
+        run: |
+          echo "原始出口 IP: $(curl -s --max-time 15 https://api.ipify.org || echo unknown)"
+          sudo apt-get install -y -qq wireguard resolvconf
+          pip install -q cryptography
+          if ! python -m src.warp; then
+            echo "WARP 注册失败，本轮不启用代理，继续用默认出口"
+            echo "warp_enabled=0" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          sudo wg-quick up warp
+          sleep 5
+          NEW_IP=$(curl -s --max-time 15 https://api.ipify.org || echo unknown)
+          echo "WARP 出口 IP: $NEW_IP"
+          echo "出口归属: $(curl -s --max-time 15 https://ipinfo.io/$NEW_IP/org || echo unknown)"
+          echo "warp_enabled=1" >> $GITHUB_OUTPUT
 
       - name: 安装 Python 依赖
         run: pip install -r requirements.txt
