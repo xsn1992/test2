@@ -315,25 +315,43 @@ class DeepSeekWeb:
             page.wait_for_timeout(random.randint(500, 1000))
 
             # 发送（带失败重试：机房 IP 下 DeepSeek 偶发「消息未能发送，请稍后重试」）
+            # 关键：同时监听 hCaptcha 域名——聊天环节的 rqdata 挑战此前被旧过滤器漏掉，
+            # 导致误以为「验证码没弹」，实际可能是弹了我们没记录也没解决。
             api_events: list[str] = []
 
             def _on_api_resp(resp):
                 u = resp.url
+                if "hcaptcha.com" in u and any(
+                    k in u for k in ("checkcaptcha", "challenge", "verify", "captcha.js")
+                ):
+                    body = ""
+                    try:
+                        body = resp.text()[:150]
+                    except Exception:  # noqa: BLE001
+                        pass
+                    api_events.append(f"HCAPTCHA {resp.status} {u.split('?')[0]} body={body}")
+                    return
                 if "chat.deepseek.com/api" in u and any(
                     k in u for k in ("chat", "pow", "completion", "search", "session")
                 ):
                     body = ""
                     try:
-                        body = resp.text()[:300]
+                        body = resp.text()[:320]
                     except Exception:  # noqa: BLE001
                         pass
                     api_events.append(f"{resp.status} {u.split('?')[0]} body={body}")
 
+            def _on_api_req(req):
+                # 记录 completion 请求体：确认 PoW 字段（pow_response/nonce）是否正常提交
+                if "chat.deepseek.com/api/v0/chat/completion" in req.url:
+                    api_events.append(f"REQ completion post_data={(req.post_data or '')[:600]}")
+
             def _on_api_fail(req):
-                if "chat.deepseek.com" in req.url:
+                if "chat.deepseek.com" in req.url or "hcaptcha.com" in req.url:
                     api_events.append(f"FAILED {req.failure} {req.url.split('?')[0]}")
 
             page.on("response", _on_api_resp)
+            page.on("request", _on_api_req)
             page.on("requestfailed", _on_api_fail)
 
             text = ""
@@ -784,6 +802,35 @@ class DeepSeekWeb:
         except Exception:  # noqa: BLE001
             return False
 
+    def _solve_chat_captcha(self, page, tag: str = "chat") -> bool:
+        """聊天发送阶段主动检测并解决 hCaptcha。
+
+        机房 IP 下 DeepSeek 会对「发消息」额外弹一道带 rqdata 的 hCaptcha
+        （chat/completion 返回 40303 CHALLENGE_REQUIRED）。此前只在登录阶段
+        处理验证码，聊天阶段从不检测，导致验证码弹出后无人解决、超时显示
+        「消息未能发送」。这里复用同一套视觉识别能力，在发送和等待两处调用。
+        返回 True 表示本轮确实检测并处理过验证码。
+        """
+        try:
+            from src.captcha import CaptchaError, has_hcaptcha, solve_hcaptcha
+        except ImportError:  # noqa: BLE001
+            return False
+        if not has_hcaptcha(page):
+            return False
+        log.info("[%s] 聊天发送阶段弹出 hCaptcha，开始自动识别…", tag)
+        cfg = {**self.captcha_cfg}
+        cfg.setdefault("api_key", os.environ.get("LLM_API_KEY", ""))
+        cfg.setdefault("base_url", os.environ.get("LLM_BASE_URL", "https://developer.amd.com.cn/radeon/api/v1"))
+        cfg.setdefault("screenshot_dir", str(self.screenshot_dir))
+        try:
+            solve_hcaptcha(page, cfg, screenshot_dir=str(self.screenshot_dir))
+            log.info("[%s] 聊天阶段 hCaptcha 已通过", tag)
+            return True
+        except CaptchaError as exc:
+            shot = self._shot(page, f"chat_captcha_failed_{tag}")
+            log.warning("[%s] 聊天阶段 hCaptcha 未通过：%s（截图：%s）", tag, exc, shot)
+            return False
+
     def _send_failed(self, page) -> bool:
         """检测 DeepSeek 是否提示「消息未能发送，请稍后重试」。"""
         try:
@@ -809,11 +856,18 @@ class DeepSeekWeb:
                 box.press("Enter")
             page.wait_for_timeout(2500)
 
+            # 聊天发送阶段可能弹 hCaptcha（40303 CHALLENGE_REQUIRED + rqdata）。
+            # 必须先过验证码，消息才会真正发出；否则干等到超时只会显示「未能发送」。
+            self._solve_chat_captcha(page, tag=f"submit{attempt}")
+            page.wait_for_timeout(1200)
+
             if not self._send_failed(page):
                 # 二次确认：实测 2.5 秒时页面还没报错，5 分钟后却显示
                 # 「消息未能发送，请稍后重试」。这里多等 3 秒再确认一次，
                 # 避免把迟到的发送失败误判为成功。
                 page.wait_for_timeout(3000)
+                # 二次确认期间验证码也可能延迟弹出，再查一次
+                self._solve_chat_captcha(page, tag=f"submit{attempt}_confirm")
                 if not self._send_failed(page):
                     log.info("消息发送成功（二次确认，第 %d 次）", attempt)
                     return
@@ -843,18 +897,29 @@ class DeepSeekWeb:
         stable = 0
         ever_had_text = False
 
+        captcha_round = 0
         while time.time() < deadline:
             page.wait_for_timeout(2000)
+
+            # 等待回答期间也可能弹聊天 hCaptcha（rqdata 挑战），先解决再读回答。
+            # 只有真正检测到验证码才计数，避免每轮都做无谓的 iframe 扫描。
+            if self._solve_chat_captcha(page, tag=f"wait{captcha_round}"):
+                captcha_round += 1
+                page.wait_for_timeout(1500)
 
             cur = self._read_answer(page)
             if cur:
                 ever_had_text = True
 
             # 迟到的发送失败：提交时没报，等待过程中才出现红字。
-            # 早失败早抛错，避免干等满 300 秒。
+            # 若这一轮刚过完验证码，先给消息一点时间进回答区，别急着判失败。
             if not cur and self._send_failed(page):
-                shot = self._shot(page, "wait_answer_send_failed")
-                raise DeepSeekWebError(f"等待回答期间检测到消息发送失败（截图：{shot}）")
+                if captcha_round > 0 and self._solve_chat_captcha(page, tag=f"wait_retry{captcha_round}"):
+                    page.wait_for_timeout(2500)
+                    cur = self._read_answer(page)
+                if not cur:
+                    shot = self._shot(page, "wait_answer_send_failed")
+                    raise DeepSeekWebError(f"等待回答期间检测到消息发送失败（截图：{shot}）")
 
             # 还在生成中（停止生成按钮还在）→ 继续等，重置稳定计数
             stopping = self._first(page, self.sel["stop"], timeout=600)
