@@ -92,15 +92,24 @@ def register() -> dict:
     cfg = account["config"]
     peer = cfg["peers"][0]
     addresses = cfg["interface"]["addresses"]
-    v4 = next((a["address"] for a in addresses if ":" not in a["address"]), None)
-    v6 = next((a["address"] for a in addresses if ":" in a["address"]), None)
+    # Cloudflare 返回格式有两种：字符串列表 ["10.0.0.2/32"] 或对象列表 [{"address": "..."}]。
+    # 之前只按对象处理，遇到字符串列表就报 "string indices must be integers"。
+    addrs = [a if isinstance(a, str) else a.get("address", "") for a in addresses]
+    v4 = next((a for a in addrs if a and ":" not in a), None)
+    v6 = next((a for a in addrs if a and ":" in a), None)
     if not v4:
         raise RuntimeError(f"未拿到 WARP IPv4 地址：{addresses}")
 
+    pub_key = peer.get("public_key") or peer.get("publicKey")
+    endpoint = peer.get("endpoint") or peer.get("server")
+    if not pub_key or not endpoint:
+        raise RuntimeError(f"WARP peer 结构异常：{list(peer.keys())}")
+
+    print(f"[warp] 注册结构 OK: addresses={addrs} peer_keys={list(peer.keys())}", flush=True)
     return {
         "private_key": priv,
-        "public_key": peer["public_key"],
-        "endpoint": peer["endpoint"],
+        "public_key": pub_key,
+        "endpoint": endpoint,
         "v4": v4,
         "v6": v6,
         "client_id": account.get("id", ""),
