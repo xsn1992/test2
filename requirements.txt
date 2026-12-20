@@ -5,3 +5,4 @@ edge-tts>=6.1.0,<9
 python-dotenv>=1.0.0,<2
 PyYAML>=6.0.0,<7
 playwright>=1.48.0,<2
+cryptography>=42.0.0,<50
