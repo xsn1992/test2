@@ -81,8 +81,20 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           echo "原始出口 IP: $(curl -s --max-time 15 https://api.ipify.org || echo unknown)"
-          # 强制非交互 + 硬超时，防止 resolvconf/tzdata 弹 debconf 交互导致永久卡住
-          timeout 180 sudo apt-get install -y -qq wireguard resolvconf || echo "apt-get 超时/失败，继续尝试"
+          # ===== 彻底规避 apt-get 卡死（已出现两次，根因是 sudo 剥离 DEBIAN_FRONTEND + debconf 交互）=====
+          # 1) wg-quick 只需 wireguard-tools，根本不需要 resolvconf（warp.conf 无 DNS= 行）；去掉它减少交互点
+          # 2) 用 `sudo env DEBIAN_FRONTEND=noninteractive` 显式传入（写 step env 会被 sudo 重置，之前无效）
+          # 3) Dpkg force-confdef/confold：遇配置冲突一律选默认、保留旧文件，debconf 绝不弹窗
+          # 4) 已装则跳过；整段 timeout 180 兜底，即便异常也绝不拖垮 job
+          if command -v wg-quick >/dev/null 2>&1; then
+            echo "wg-quick 已预装，跳过 apt-get（彻底规避 apt 卡死）"
+          else
+            echo "安装 wireguard-tools（非交互 + conf 冲突自动选默认）"
+            timeout 180 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              -o Dpkg::Options::=--force-confdef \
+              -o Dpkg::Options::=--force-confold \
+              wireguard-tools || echo "apt-get 超时/失败，继续尝试"
+          fi
           pip install -q cryptography
           # 优先复用已保存的固定密钥（Secret WARP_CONF_B64），避免每次重复注册。
           # 首次运行 Secret 为空时，现场注册一次，warp.py 会把配置 base64 打到日志供保存。
