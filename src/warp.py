@@ -157,6 +157,7 @@ PersistentKeepalive = 25
 
 
 def main() -> int:
+    import base64
     try:
         info = register()
         print(
@@ -164,6 +165,13 @@ def main() -> int:
             flush=True,
         )
         write_config(info)
+        # 把生成的配置 base64 打印到日志，供首次注册后抓取并存为 Secret WARP_CONF_B64。
+        # 后续 run 从 Secret 复用固定密钥，不再重复注册。
+        conf = Path("warp.conf").read_text()
+        b64 = base64.b64encode(conf.encode()).decode()
+        print(f"[warp] WARP_CONF_B64_BEGIN", flush=True)
+        print(b64, flush=True)
+        print(f"[warp] WARP_CONF_B64_END", flush=True)
         return 0
     except Exception as exc:  # noqa: BLE001
         print(f"[warp] 失败：{exc}", flush=True)
