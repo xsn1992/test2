@@ -177,6 +177,11 @@ jobs:
       - name: 视觉链路自检（样例文案 TTS + 动效出片，不碰 DeepSeek）
         if: inputs.visual_test == '1'
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          DINGTALK_KEYWORD: 分析
         run: python -m src.visual_test
 
       - name: 运行主流程
