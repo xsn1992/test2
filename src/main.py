@@ -20,7 +20,14 @@ from src.host import upload_to_release  # noqa: E402
 from src.llm import LLMError  # noqa: E402
 from src.market import fetch_all  # noqa: E402
 from src.notify import notify_all  # noqa: E402
-from src.render_video import build_video, build_video_with_timings, render_slides  # noqa: E402
+from src.render_video import (  # noqa: E402
+    audio_duration,
+    build_video,
+    build_video_with_effects,
+    build_video_with_timings,
+    render_animated_slides,
+    render_slides,
+)
 from src.sanitize import is_clean, sanitize_payload  # noqa: E402
 from src.slot import (  # noqa: E402
     detect_mode,
@@ -29,7 +36,7 @@ from src.slot import (  # noqa: E402
     slot_label,
     weekday_cn,
 )
-from src.tts import synthesize, synthesize_segments  # noqa: E402
+from src.tts import synthesize, synthesize_segments, synthesize_segments_with_timings  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -222,24 +229,24 @@ def main() -> int:
     try:
         audio = None
         durations: list[float] = []
+        boundaries: list[list[dict]] = []
         tts_cfg = cfg.get("tts", {})
-        slides = render_slides(payload, out_dir / "slides", date_str, label)
         # 音画严格对齐：每段音频对应一张幻灯片。
-        # 顺序必须与 render_slides 一致：封面 → sections → 免责声明。
-        # 封面页不朗读标题（用户反馈：标题带括号、朗读听起来怪且重复）。
-        # 封面段传空串 → 生成短静音，画面停留片刻后进入正文朗读。
+        # 顺序：封面 → sections → 免责声明（与 render_animated_slides 一致）。
+        # 封面页不朗读标题（标题带括号、朗读听起来怪且重复）；封面段传空串 → 短静音。
         segments = (
             [""]
             + [s.get("content", "") for s in payload.get("sections", [])]
             + [payload.get("disclaimer", "")]
         )
-        if len(segments) != len(slides):
+        expected = 2 + len(payload.get("sections", []))
+        if len(segments) != expected:
             log.warning("段落数(%d)与画面数(%d)不一致，按画面数截断/补齐",
-                        len(segments), len(slides))
-            segments = (segments + [""] * len(slides))[: len(slides)]
+                        len(segments), expected)
+            segments = (segments + [""] * expected)[:expected]
         if tts_cfg.get("enabled", True):
             audio_path = out_dir / "voice.mp3"
-            audio, durations = synthesize_segments(
+            audio, durations, boundaries = synthesize_segments_with_timings(
                 segments,
                 tts_cfg.get("voice", "zh-CN-YunxiNeural"),
                 tts_cfg.get("rate", "+0%"),
@@ -248,17 +255,52 @@ def main() -> int:
             if audio is not None:
                 log.info("分段语音合成完成（%d 段）", len(durations))
 
+        fps = cfg["video"].get("fps", 30)
+        effects_on = bool(cfg.get("video", {}).get("effects", True))
+        video_path = None
         if audio is not None and durations:
-            video_path = build_video_with_timings(
-                slides, audio, durations, out_dir / "final.mp4",
-                fps=cfg["video"].get("fps", 30),
-            )
+            if effects_on:
+                try:
+                    total_audio = audio_duration(audio)
+                    s = sum(durations) or 1.0
+                    scale = (total_audio / s) if total_audio > 1 else 1.0
+                    cal_durations = [d * scale for d in durations]
+                    cal_bounds: list[list[dict]] = []
+                    for bl in boundaries:
+                        cal_bounds.append(
+                            [
+                                {
+                                    "start": float(b.get("start", 0.0)) * scale,
+                                    "end": float(b.get("end", 0.0)) * scale,
+                                    "text": b.get("text", ""),
+                                }
+                                for b in (bl or [])
+                            ]
+                        )
+                    while len(cal_bounds) < len(cal_durations):
+                        cal_bounds.append([])
+                    slide_states = render_animated_slides(
+                        payload, out_dir / "slides_anim", date_str, label,
+                        cal_durations, cal_bounds,
+                    )
+                    video_path = build_video_with_effects(
+                        slide_states, audio, out_dir / "final.mp4", fps=fps,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("动效版出片失败，回退静态分段版：%s", exc)
+                    video_path = None
+            if video_path is None:
+                slides = render_slides(payload, out_dir / "slides", date_str, label)
+                video_path = build_video_with_timings(
+                    slides, audio, durations, out_dir / "final.mp4", fps=fps,
+                )
         else:
             # 降级路径：TTS 失败则用平均时长出无声视频（保底出片）
             log.warning("分段 TTS 不可用，降级为平均时长的无声视频")
+            slides = render_slides(payload, out_dir / "slides", date_str, label)
             video_path = build_video(
                 slides, None, out_dir / "final.mp4",
-                fps=cfg["video"].get("fps", 30),
+                fps=fps,
                 base_seconds=cfg["video"].get("slide_seconds", 5),
             )
         log.info("视频生成完成：%s", video_path)

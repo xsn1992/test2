@@ -84,6 +84,8 @@ video:
   width: 1080
   height: 1920
   fps: 30
+  # 方案A动效：逐句高亮字幕 + 缓慢推近 + 淡入淡出（失败自动回退静态分段版）
+  effects: true
   # 每张幻灯片的基准停留秒数（会被 TTS 音频时长等比缩放）
   slide_seconds: 5
 

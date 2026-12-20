@@ -15,6 +15,36 @@ async def _synth(text: str, voice: str, rate: str, out_path: str) -> None:
     await communicate.save(out_path)
 
 
+async def _synth_with_timings(
+    text: str, voice: str, rate: str, out_path: str
+) -> tuple[bool, list[dict]]:
+    """合成语音并收集词级时间轴（edge-tts 的 WordBoundary 事件）。
+
+    返回 (是否成功, boundaries)。boundaries 每项：
+      {"start": 秒, "end": 秒, "text": 该词文本}
+    时间相对本段音频起点。用于画面逐句高亮字幕。
+    """
+    communicate = edge_tts.Communicate(text, voice, rate=rate)
+    audio = bytearray()
+    boundaries: list[dict] = []
+    async for chunk in communicate.stream():
+        ctype = chunk.get("type")
+        if ctype == "audio":
+            audio.extend(chunk.get("data", b""))
+        elif ctype == "WordBoundary":
+            off = float(chunk.get("offset", 0) or 0) / 1e7
+            dur = float(chunk.get("duration", 0) or 0) / 1e7
+            txt = (chunk.get("text") or "").strip()
+            if txt:
+                boundaries.append(
+                    {"start": round(off, 3), "end": round(off + dur, 3), "text": txt}
+                )
+    if len(audio) <= 1024:
+        return False, []
+    Path(out_path).write_bytes(bytes(audio))
+    return True, boundaries
+
+
 def synthesize(text: str, voice: str, rate: str, out_path: Path) -> bool:
     """合成语音，成功返回 True。失败时静默降级为无声视频。"""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -25,6 +55,17 @@ def synthesize(text: str, voice: str, rate: str, out_path: Path) -> bool:
     except Exception as exc:  # noqa: BLE001
         log.warning("TTS 合成失败，将生成无声视频：%s", exc)
         return False
+
+
+def _synthesize_one(text: str, voice: str, rate: str, out_path: Path) -> tuple[bool, list[dict]]:
+    """带超时的单段合成 + 词级时间轴。失败返回 (False, [])。"""
+    try:
+        return asyncio.run(
+            asyncio.wait_for(_synth_with_timings(text, voice, rate, str(out_path)), timeout=120)
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("TTS 合成失败，将生成无声视频：%s", exc)
+        return False, []
 
 
 def _probe_duration(path: Path) -> float:
@@ -41,13 +82,13 @@ def _probe_duration(path: Path) -> float:
         return 0.0
 
 
-def synthesize_segments(
+def synthesize_segments_with_timings(
     segments: list[str], voice: str, rate: str, out_path: Path
-) -> tuple[Path | None, list[float]]:
-    """逐段合成语音并返回每段精确时长，用于画面与音频严格对齐。
+) -> tuple[Path | None, list[float], list[list[dict]]]:
+    """逐段合成语音并返回每段精确时长 + 词级时间轴，用于画面与音频严格对齐 + 逐句高亮。
 
-    返回 (合并后的音频路径, 每段时长列表)。任何一段失败都整体回退 None，
-    让调用方降级为无声视频（保持行为一致）。
+    返回 (合并后的音频路径, 每段时长列表, 每段词级时间轴列表)。
+    任何一段失败都整体回退 None，让调用方降级为无声视频（保持行为一致）。
 
     段与幻灯片一一对应：segments[i] 对应 slide[i]，画面按 durations[i] 停留，
     从根因上解决「音频先讲、画面后跳」的错位。
@@ -59,6 +100,7 @@ def synthesize_segments(
     seg_dir.mkdir(parents=True, exist_ok=True)
     seg_paths: list[Path] = []
     durations: list[float] = []
+    all_boundaries: list[list[dict]] = []
 
     for i, text in enumerate(segments, 1):
         if not text or not text.strip():
@@ -72,14 +114,17 @@ def synthesize_segments(
             )
             seg_paths.append(seg)
             durations.append(silence_sec)
+            all_boundaries.append([])
             continue
         seg = seg_dir / f"seg_{i:02d}.mp3"
-        if not synthesize(text, voice, rate, seg):
+        ok, bnd = _synthesize_one(text, voice, rate, seg)
+        if not ok:
             log.warning("第 %d 段 TTS 失败，整体降级为无声视频", i)
-            return None, []
+            return None, [], []
         d = _probe_duration(seg)
         seg_paths.append(seg)
         durations.append(d)
+        all_boundaries.append(bnd)
 
     # 拼接所有段为一个完整音频（concat demuxer，无重编码）
     concat_txt = seg_dir / "concat.txt"
@@ -94,6 +139,14 @@ def synthesize_segments(
     )
     if r.returncode != 0 or not out_path.exists():
         log.warning("分段音频拼接失败，降级为无声视频：%s", (r.stderr or "")[-300:])
-        return None, []
+        return None, [], []
     log.info("分段 TTS 完成：%d 段，时长=%s", len(durations), [round(x, 1) for x in durations])
-    return out_path, durations
+    return out_path, durations, all_boundaries
+
+
+def synthesize_segments(
+    segments: list[str], voice: str, rate: str, out_path: Path
+) -> tuple[Path | None, list[float]]:
+    """兼容旧调用：返回 (音频路径, 每段时长)。"""
+    audio, durations, _ = synthesize_segments_with_timings(segments, voice, rate, out_path)
+    return audio, durations
