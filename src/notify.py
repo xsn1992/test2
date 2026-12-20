@@ -366,13 +366,16 @@ def notify_all(
             log.error("企业微信推送异常：%s", exc)
             results["wecom_error"] = False
 
-    # 4) 钉钉（备用通道：企业微信没配/推送失败/force_dingtalk 时发）
+    # 4) 钉钉（常规通道：配置了就发，成功/失败都同步，不再只做企业微信的备胎）
+    # 用户要求钉钉每次都收到推送（含成功出片通知），避免只有企业微信有消息。
     dt_hook = env.get("DINGTALK_WEBHOOK", "")
-    if dt_hook and (force_dingtalk or not wecom_url or not wecom_ok):
+    if dt_hook:
         if force_dingtalk:
             log.warning("强制发送钉钉告警（登录失败等必须留痕场景）")
-        elif wecom_url:
-            log.warning("企业微信推送失败，切到备用通道钉钉")
+        elif not wecom_url or not wecom_ok:
+            log.warning("企业微信未配置或推送失败，钉钉作为主通道补位")
+        else:
+            log.info("钉钉作为常规通道同步推送（成功也发）")
         results["dingtalk_webhook"] = dingtalk_webhook(
             dt_hook,
             env.get("DINGTALK_SECRET", ""),

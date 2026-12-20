@@ -126,6 +126,8 @@ class DeepSeekWeb:
         self.temp_mail_addr = os.environ.get("TEMPORAM_EMAIL", "") or self.email_verify_cfg.get("email", "")
         sel = cfg.get("selectors") or {}
         self.sel = {**DEFAULT_SELECTORS, **sel}
+        # 登录降级链配置：state_retries=登录态失效时 reload 重试次数（应对偶发误判）
+        self.login_cfg = cfg.get("login_chain") or {}
 
     # ---------- 内部工具 ----------
     @staticmethod
@@ -271,15 +273,32 @@ class DeepSeekWeb:
 
             self._accept_cookies(page)
 
-            # ---- 登录态优先：带有效 storage_state 时页面直接进对话，绝不弹登录/验证码 ----
-            # 先判断是否已登录。已登录就完全跳过验证码与邮箱验证，从源头避开 hCaptcha。
+            # ---- 三级登录降级链：登录态 → 账号密码 → 抛异常回退 API ----
+            # 第 1 级：登录态免密直进。带有效 storage_state 时页面直接进对话，
+            # 绝不弹登录/验证码。偶发失效时 reload 重试，避免误降到第 2 级触发验证码。
             logged_in = self._is_logged_in(page)
+            state_retries = int(self.login_cfg.get("state_retries", 2))
+            for state_attempt in range(1, state_retries + 1):
+                if logged_in:
+                    break
+                if not had_state:
+                    break  # 本来就没登录态，没必要 reload 重试
+                log.warning("登录态首次判定失效，reload 重试（第 %d/%d 次）",
+                            state_attempt, state_retries)
+                page.goto(HOME, wait_until="domcontentloaded", timeout=90000)
+                page.wait_for_timeout(2500)
+                self._accept_cookies(page)
+                logged_in = self._is_logged_in(page)
+
             if logged_in:
                 log.info("已登录（%s）——跳过图形验证码与邮箱验证，直接进入对话",
                          "使用已有 storage_state" if had_state else "会话有效")
             else:
-                log.info("未登录（%s），进入登录流程",
-                         "但携带的 storage_state 已失效" if had_state else "无 storage_state")
+                # 第 2 级：账号密码登录（会触发 hCaptcha + 邮箱验证码）。
+                # 注意：这一级失败会抛 DeepSeekWebError，由 analyze 的 provider 链回退到 API（第 3 级）。
+                reason = ("reload 后仍失效" if had_state
+                          else ("强制登录" if self.force_login else "无 storage_state"))
+                log.warning("登录态不可用（%s），降级到账号密码登录", reason)
                 # 登录页才可能有 hCaptcha / 邮箱验证，未登录时先处理掉
                 self._handle_captcha(page)
                 self._handle_email_verification(page)
@@ -297,7 +316,7 @@ class DeepSeekWeb:
                         f"并更新仓库 Secret DEEPSEEK_STATE_B64（截图：{shot}）"
                     )
 
-                # 登录流程走完再复核一次，仍没登录就判失败
+                # 登录流程走完再复核一次，仍没登录就判失败（→ 第 3 级回退 API）
                 if not self._is_logged_in(page):
                     shot = self._shot(page, "deepseek_login_still_failed")
                     browser.close()

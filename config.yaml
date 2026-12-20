@@ -37,6 +37,9 @@ deepseek_web:
   web_search: true                  # 智能搜索必开——时效性的来源（每次运行强制检查）
   deep_thinking: true               # 深度思考必开——用户要求，每次运行强制检查
   require_toggles: true             # 每次运行强制检查开关（联网搜索必开）
+  # 三级登录降级链：登录态免密直进 → 失效 reload 重试 → 账号密码登录 → 回退 API
+  login_chain:
+    state_retries: 2                # 登录态判定失效时 reload 重试次数（应对偶发误判）
   # 账号密码自动登录：凭据走环境变量 DEEPSEEK_EMAIL / DEEPSEEK_PASSWORD，不写进仓库
   screenshot_dir: output
   captcha:
