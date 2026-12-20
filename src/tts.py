@@ -75,18 +75,48 @@ def _synthesize_one(text: str, voice: str, rate: str, out_path: Path) -> tuple[b
         return False, []
 
 
-def _probe_duration(path: Path) -> float:
-    """用 ffprobe 读音频时长（秒）。"""
-    import subprocess
-    r = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=nw=1:nk=1", str(path)],
-        capture_output=True, text=True,
-    )
+def _ffmpeg_exe() -> str:
+    """定位 ffmpeg：优先系统 PATH（云端 apt 安装），本地缺失时回退 imageio-ffmpeg。"""
+    import shutil
+
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
     try:
-        return float(r.stdout.strip() or 0)
-    except ValueError:
+        import imageio_ffmpeg  # type: ignore
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return "ffmpeg"
+
+
+def _probe_duration(path: Path) -> float:
+    """读音频时长（秒）：优先 ffprobe，缺失时回退 ffmpeg -i 解析。"""
+    import re
+    import subprocess
+
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True, text=True,
+        )
+        v = float((r.stdout or "").strip() or 0)
+        if v > 0:
+            return v
+    except (OSError, ValueError):
+        pass
+    try:
+        r = subprocess.run(
+            [_ffmpeg_exe(), "-hide_banner", "-i", str(path)],
+            capture_output=True, text=True, errors="replace",
+        )
+    except OSError:
         return 0.0
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr or "")
+    if not m:
+        return 0.0
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
 
 
 def synthesize_segments_with_timings(
@@ -115,7 +145,7 @@ def synthesize_segments_with_timings(
             silence_sec = 1.5
             seg = seg_dir / f"seg_{i:02d}.mp3"
             subprocess.run(
-                ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                [_ffmpeg_exe(), "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
                  "-t", str(silence_sec), "-c:a", "libmp3lame", str(seg)],
                 capture_output=True, text=True,
             )
@@ -140,14 +170,19 @@ def synthesize_segments_with_timings(
     )
     # 统一重编码为 24kHz/mono，避免各段 mp3 编码参数差异导致 concat 后时长错乱
     r = subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+        [_ffmpeg_exe(), "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
          "-ar", "24000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k", str(out_path)],
         capture_output=True, text=True,
     )
     if r.returncode != 0 or not out_path.exists():
         log.warning("分段音频拼接失败，降级为无声视频：%s", (r.stderr or "")[-300:])
         return None, [], []
-    log.info("分段 TTS 完成：%d 段，时长=%s", len(durations), [round(x, 1) for x in durations])
+    log.info(
+        "分段 TTS 完成：%d 段，时长=%s，词级时间轴=%s",
+        len(durations),
+        [round(x, 1) for x in durations],
+        [len(b or []) for b in all_boundaries],
+    )
     return out_path, durations, all_boundaries
 
 
