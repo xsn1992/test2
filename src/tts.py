@@ -62,15 +62,16 @@ def synthesize_segments(
 
     for i, text in enumerate(segments, 1):
         if not text or not text.strip():
-            # 空段给一个极短静音，保持段数对齐
+            # 空段（封面页）给一段静音，保持段数对齐，同时留时间看清标题画面
+            silence_sec = 1.5
             seg = seg_dir / f"seg_{i:02d}.mp3"
             subprocess.run(
                 ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
-                 "-t", "0.6", "-c:a", "libmp3lame", str(seg)],
+                 "-t", str(silence_sec), "-c:a", "libmp3lame", str(seg)],
                 capture_output=True, text=True,
             )
             seg_paths.append(seg)
-            durations.append(0.6)
+            durations.append(silence_sec)
             continue
         seg = seg_dir / f"seg_{i:02d}.mp3"
         if not synthesize(text, voice, rate, seg):

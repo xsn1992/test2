@@ -258,12 +258,33 @@ def _plain_text_to_result(text: str) -> dict:
     if not parts:
         raise ValueError("纯文本为空")
 
-    headline = (re.split(r"[。！？\n]", parts[0])[0].strip() or "今日市场复盘")[:18]
-    highlights = [re.split(r"[。！？]", p)[0].strip()[:14] for p in parts[:3]]
+    def _clean_title(s: str, limit: int) -> str:
+        """生成干净的标题：去掉括号/引号/序号等杂符，按完整词截断，不带半截括号。"""
+        s = s.strip()
+        # 去掉各种括号及其内容（含半截括号，如「分层仓位参考框架（个」）
+        s = re.sub(r"[（(][^）)]*[）)]?", "", s)
+        s = re.sub(r"[）)](?=[^\u4e00-\u9fff]|$)", "", s)
+        # 去掉引号、书名号、方括号、序号、markdown 符号（去掉冒号，下面用作分隔符）
+        s = re.sub(r"[""''「」『』《》【】#*]", "", s)
+        s = s.replace("[", "").replace("]", "")
+        s = re.sub(r"^\d+[.、,，]\s*", "", s)
+        s = s.strip(" 。！？，、；：")
+        # 按完整短句截断：优先在逗号/顿号/冒号处断，避免切出半句话或把两句拼一起
+        cut = re.split(r"[，,、；;：:]", s)[0].strip()
+        if not cut:
+            cut = s
+        if len(cut) > limit:
+            cut = cut[:limit].rstrip(" 。！？，、；：")
+        return cut or "市场观察"
+
+    headline = _clean_title(re.split(r"[。！？\n]", parts[0])[0], 16) or "今日市场复盘"
+    highlights = [_clean_title(re.split(r"[。！？]", p)[0], 14) for p in parts[:3]]
     sections = []
     for i, p in enumerate(parts):
-        title = (highlights[i] if i < len(highlights) else f"观点{i + 1}")
-        sections.append({"title": title[:10] or f"观点{i + 1}", "content": p})
+        title = (highlights[i] if i < len(highlights) else "")
+        if not title:
+            title = _clean_title(p, 12) or f"观点{i + 1}"
+        sections.append({"title": title, "content": p})
     return {
         "headline": headline,
         "cover_title": headline[:12],

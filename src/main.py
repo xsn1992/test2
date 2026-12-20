@@ -226,8 +226,10 @@ def main() -> int:
         slides = render_slides(payload, out_dir / "slides", date_str, label)
         # 音画严格对齐：每段音频对应一张幻灯片。
         # 顺序必须与 render_slides 一致：封面 → sections → 免责声明。
+        # 封面页不朗读标题（用户反馈：标题带括号、朗读听起来怪且重复）。
+        # 封面段传空串 → 生成短静音，画面停留片刻后进入正文朗读。
         segments = (
-            [payload.get("headline", "")]
+            [""]
             + [s.get("content", "") for s in payload.get("sections", [])]
             + [payload.get("disclaimer", "")]
         )

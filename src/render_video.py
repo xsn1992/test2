@@ -87,13 +87,33 @@ def _slide_cover(payload: dict, date_str: str, label: str, idx: int, total: int)
 
 def _slide_text(sec: dict, idx: int, total: int) -> Image.Image:
     img, d = _base()
-    d.text((80, 200), sec.get("title", ""), font=_font(76), fill=FG)
+    title = sec.get("title", "")
+    content = sec.get("content", "")
+
+    # 标题：字号自适应，长标题自动缩小，保证一行放得下且干净
+    title_size = 76
+    while title_size > 44 and d.textlength(title, font=_font(title_size)) > W - 160:
+        title_size -= 4
+    d.text((80, 200), title, font=_font(title_size), fill=FG)
     d.line([80, 320, W - 80, 320], fill=(60, 70, 92), width=3)
 
+    # 正文：按内容长度自适应字号与行距，确保全部文字都在画面内（手机端不裁切）
+    body_size = 52 if len(content) <= 90 else (46 if len(content) <= 130 else 40)
+    line_gap = int(body_size * 1.55)
+    max_y = H - 190  # 给底部页码留白
+    font = _font(body_size)
+    lines = _wrap(d, content, font, W - 160)
+    # 若仍超高，逐级缩小字号直到容纳（极端长段落兜底）
+    while lines and 400 + len(lines) * line_gap > max_y and body_size > 28:
+        body_size -= 3
+        line_gap = int(body_size * 1.55)
+        font = _font(body_size)
+        lines = _wrap(d, content, font, W - 160)
+
     y = 400
-    for line in _wrap(d, sec.get("content", ""), _font(52), W - 160):
-        d.text((80, y), line, font=_font(52), fill=FG)
-        y += 86
+    for line in lines:
+        d.text((80, y), line, font=font, fill=FG)
+        y += line_gap
 
     d.text((80, H - 130), f"{idx}/{total}", font=_font(30), fill=MUTED)
     return img
