@@ -210,18 +210,51 @@ def _plain_text_to_result(text: str) -> dict:
     text = _clean_speech(text)
     text = re.sub(r"^```(?:markdown|text)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text).strip()
-    # 按空行切段；只有一段时按中文句号粗切成多段
-    parts = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    if len(parts) == 1:
-        sents = [s.strip() for s in re.split(r"(?<=[。！？])", text) if s.strip()]
-        parts, buf = [], ""
+    # 按空行切段；随后统一做「超长段落再切分」与「过短标题段合并」，
+    # 保证每张幻灯片停留时长均匀，避免某段几百字导致画面停 2 分钟。
+    raw_parts = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    MAX_CHARS = 160  # 单段上限：约 30～40 秒口播，画面切换节奏舒适
+
+    def _split_long(para: str) -> list[str]:
+        if len(para) <= MAX_CHARS:
+            return [para]
+        sents = [s.strip() for s in re.split(r"(?<=[。！？])", para) if s.strip()]
+        out: list[str] = []
+        buf = ""
         for s in sents:
-            buf += s
-            if len(buf) >= 90:
-                parts.append(buf)
-                buf = ""
+            # 单句就超长（模型没断句）：按长度硬切
+            if len(s) > MAX_CHARS:
+                if buf:
+                    out.append(buf)
+                    buf = ""
+                for k in range(0, len(s), MAX_CHARS):
+                    out.append(s[k:k + MAX_CHARS])
+                continue
+            if len(buf) + len(s) > MAX_CHARS and buf:
+                out.append(buf)
+                buf = s
+            else:
+                buf += s
         if buf:
-            parts.append(buf)
+            out.append(buf)
+        return out
+
+    parts: list[str] = []
+    for para in raw_parts:
+        parts.extend(_split_long(para))
+
+    # 合并过短的独立标题段（如「分层仓位参考框架（个人操作参考，非推荐）」）到下一段，
+    # 避免出现只有标题、没有实质内容的空洞画面。
+    merged: list[str] = []
+    for p in parts:
+        # 模型自己写的免责句不单独成段（底部已有固定免责，避免重复画面）
+        if "仅为系统个人操作建议" in p or ("不构成任何投资建议" in p and len(p) <= 40):
+            continue
+        if len(p) <= 20 and merged:
+            merged[-1] = merged[-1] + " " + p
+        else:
+            merged.append(p)
+    parts = merged
     if not parts:
         raise ValueError("纯文本为空")
 
