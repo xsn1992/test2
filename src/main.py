@@ -1,4 +1,4 @@
-"""主流程：判定时段 → 联网大模型写稿 → 合规清洗 → TTS → 出片 → 推送飞书/钉钉/企业微信。"""
+"""主流程：判定时段 → 联网大模型写稿 → 合规清洗 → TTS → 出片 → 推送钉钉（唯一主通道）。"""
 from __future__ import annotations
 
 import argparse
@@ -20,7 +20,7 @@ from src.host import upload_to_release  # noqa: E402
 from src.llm import LLMError  # noqa: E402
 from src.market import fetch_all  # noqa: E402
 from src.notify import notify_all  # noqa: E402
-from src.render_video import build_video, render_slides  # noqa: E402
+from src.render_video import build_video, build_video_with_timings, render_slides  # noqa: E402
 from src.sanitize import is_clean, sanitize_payload  # noqa: E402
 from src.slot import (  # noqa: E402
     detect_mode,
@@ -29,7 +29,7 @@ from src.slot import (  # noqa: E402
     slot_label,
     weekday_cn,
 )
-from src.tts import synthesize  # noqa: E402
+from src.tts import synthesize, synthesize_segments  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -102,7 +102,7 @@ def main() -> int:
         log.error("provider 列表包含 api，但缺少 LLM_API_KEY")
         return 1
 
-    # ---- 容错：DeepSeek 网页版登录失败/调用失败时，立刻通过企业微信告警 ----
+    # ---- 容错：DeepSeek 网页版登录失败/调用失败时，立刻通过钉钉告警 ----
     notify_on = not args.no_notify
 
     def _alert(title: str, lines: list[str], force_dingtalk: bool = False) -> None:
@@ -129,7 +129,7 @@ def main() -> int:
                     "处理：已自动回退到备用 API 继续生成，本次内容不受影响。",
                     "你需要做的：在能开浏览器的电脑上执行 `python -m src.export_state` 登录后导出登录态，",
                     "把打印出的 base64 更新到仓库 Secret `DEEPSEEK_STATE_B64`（这一步能跳过验证码）。",
-                    "本告警已强制同步到钉钉备用通道。",
+                    "本告警通过钉钉主通道推送。",
                 ],
                 force_dingtalk=True,
             )
@@ -140,7 +140,7 @@ def main() -> int:
                     f"时段：{label}",
                     f"原因：{reason}",
                     "处理：已自动回退到备用 API 继续生成，本次内容不受影响。",
-                    "本告警已强制同步到钉钉备用通道。",
+                    "本告警通过钉钉主通道推送。",
                 ],
                 force_dingtalk=True,
             )
@@ -221,31 +221,44 @@ def main() -> int:
     # ---------- 3) TTS + 4) 出片（任何一步炸了都要告警，不能静默失败） ----------
     try:
         audio = None
+        durations: list[float] = []
         tts_cfg = cfg.get("tts", {})
+        slides = render_slides(payload, out_dir / "slides", date_str, label)
+        # 音画严格对齐：每段音频对应一张幻灯片。
+        # 顺序必须与 render_slides 一致：封面 → sections → 免责声明。
+        segments = (
+            [payload.get("headline", "")]
+            + [s.get("content", "") for s in payload.get("sections", [])]
+            + [payload.get("disclaimer", "")]
+        )
+        if len(segments) != len(slides):
+            log.warning("段落数(%d)与画面数(%d)不一致，按画面数截断/补齐",
+                        len(segments), len(slides))
+            segments = (segments + [""] * len(slides))[: len(slides)]
         if tts_cfg.get("enabled", True):
-            full_text = "。".join(
-                [payload.get("headline", "")]
-                + [s.get("content", "") for s in payload.get("sections", [])]
-                + [payload.get("disclaimer", "")]
-            )
             audio_path = out_dir / "voice.mp3"
-            if synthesize(
-                full_text,
+            audio, durations = synthesize_segments(
+                segments,
                 tts_cfg.get("voice", "zh-CN-YunxiNeural"),
                 tts_cfg.get("rate", "+0%"),
                 audio_path,
-            ):
-                audio = audio_path
-                log.info("语音合成完成")
+            )
+            if audio is not None:
+                log.info("分段语音合成完成（%d 段）", len(durations))
 
-        slides = render_slides(payload, out_dir / "slides", date_str, label)
-        video_path = build_video(
-            slides,
-            audio,
-            out_dir / "final.mp4",
-            fps=cfg["video"].get("fps", 30),
-            base_seconds=cfg["video"].get("slide_seconds", 5),
-        )
+        if audio is not None and durations:
+            video_path = build_video_with_timings(
+                slides, audio, durations, out_dir / "final.mp4",
+                fps=cfg["video"].get("fps", 30),
+            )
+        else:
+            # 降级路径：TTS 失败则用平均时长出无声视频（保底出片）
+            log.warning("分段 TTS 不可用，降级为平均时长的无声视频")
+            video_path = build_video(
+                slides, None, out_dir / "final.mp4",
+                fps=cfg["video"].get("fps", 30),
+                base_seconds=cfg["video"].get("slide_seconds", 5),
+            )
         log.info("视频生成完成：%s", video_path)
     except Exception as exc:  # noqa: BLE001
         log.exception("出片失败")

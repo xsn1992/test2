@@ -1,16 +1,15 @@
-"""把成片与文档推送到飞书 / 钉钉 / 企业微信，供人工下载后发布。
+"""把成片与文档推送到钉钉（主通道），供人工下载后发布。
 
-支持通道（可同时配多个，缺哪个就跳过哪个）：
-  1. 飞书群机器人 webhook   —— 发卡片 + 下载链接
-  2. 飞书自建应用           —— 直接发 mp4 文件到群/个人
-  3. 钉钉群机器人 webhook   —— 发 markdown + 下载链接
-  4. 企业微信群机器人       —— 发 markdown 摘要 + 直接上传 mp4/文档文件（推荐）
+当前启用的通道：
+  1. 钉钉群机器人 webhook   —— 发 markdown 摘要 + 下载链接（唯一主通道，成功/失败都发）
 
-企业微信配置（二选一即可）：
-  WECHAT_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx
-  WECHAT_KEY=xxxx            # 只给 key 也行，代码自动拼 URL
+飞书通道（FEISHU_WEBHOOK / FEISHU_APP_*）如需可随时启用；企业微信已按用户要求移除，
+相关函数定义保留但不再被调用，避免将来误恢复。
 
-配置全部走环境变量，缺哪个就跳过哪个，不影响其他通道。
+钉钉配置：
+  DINGTALK_WEBHOOK https://oapi.dingtalk.com/robot/send?access_token=xxxx
+  DINGTALK_SECRET  xxxx   # 加签安全设置（可选）
+  DINGTALK_KEYWORD 分析   # 自定义关键词（可选）
 """
 from __future__ import annotations
 
@@ -322,8 +321,8 @@ def notify_all(
 ) -> dict:
     """按环境变量里配置的通道逐个推送，返回每个通道的结果。
 
-    force_dingtalk=True 时，即使企业微信成功也强制发钉钉。
-    用于「DeepSeek 登录失败」这类必须留痕到备用通道的告警。
+    用户要求：只用钉钉推送（企业微信已移除）。钉钉是唯一主通道，成功/失败都发。
+    force_dingtalk 保留兼容旧调用，语义不变（告警留痕）。
     """
     results: dict[str, bool] = {}
 
@@ -353,29 +352,16 @@ def notify_all(
             log.error("飞书应用推送异常：%s", exc)
             results["feishu_app_file"] = False
 
-    # 3) 企业微信群机器人（主通道：发摘要 + 视频 + 文档）
-    wecom_url = _wecom_target(env)[0]
-    wecom_ok = False
-    if wecom_url:
-        try:
-            wx = wecom_push(env, title, lines, video_path=video_path, video_url=video_url, docs=docs)
-            results.update(wx)
-            # 主消息发出去了才算成功；视频上传失败也视为「推送失败」，触发钉钉兜底
-            wecom_ok = bool(wx.get("wecom_markdown")) and bool(wx.get("wecom_video", True))
-        except Exception as exc:  # noqa: BLE001
-            log.error("企业微信推送异常：%s", exc)
-            results["wecom_error"] = False
+    # 3) 企业微信已按用户要求移除（曾为主通道，现统一走钉钉）
+    # 保留 wecom_push 等函数定义以备将来恢复，但 notify_all 不再调用。
 
-    # 4) 钉钉（常规通道：配置了就发，成功/失败都同步，不再只做企业微信的备胎）
-    # 用户要求钉钉每次都收到推送（含成功出片通知），避免只有企业微信有消息。
+    # 4) 钉钉（唯一主通道：配置了就发，成功/失败都同步）
     dt_hook = env.get("DINGTALK_WEBHOOK", "")
     if dt_hook:
         if force_dingtalk:
-            log.warning("强制发送钉钉告警（登录失败等必须留痕场景）")
-        elif not wecom_url or not wecom_ok:
-            log.warning("企业微信未配置或推送失败，钉钉作为主通道补位")
+            log.warning("发送钉钉告警（登录失败等必须留痕场景）")
         else:
-            log.info("钉钉作为常规通道同步推送（成功也发）")
+            log.info("钉钉作为唯一主通道推送（成功也发）")
         results["dingtalk_webhook"] = dingtalk_webhook(
             dt_hook,
             env.get("DINGTALK_SECRET", ""),
@@ -385,5 +371,5 @@ def notify_all(
         )
 
     if not results:
-        log.warning("没有配置任何推送通道（飞书/钉钉/企业微信），跳过推送")
+        log.warning("没有配置任何推送通道（钉钉/飞书），跳过推送")
     return results

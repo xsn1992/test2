@@ -25,3 +25,74 @@ def synthesize(text: str, voice: str, rate: str, out_path: Path) -> bool:
     except Exception as exc:  # noqa: BLE001
         log.warning("TTS 合成失败，将生成无声视频：%s", exc)
         return False
+
+
+def _probe_duration(path: Path) -> float:
+    """用 ffprobe 读音频时长（秒）。"""
+    import subprocess
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=nw=1:nk=1", str(path)],
+        capture_output=True, text=True,
+    )
+    try:
+        return float(r.stdout.strip() or 0)
+    except ValueError:
+        return 0.0
+
+
+def synthesize_segments(
+    segments: list[str], voice: str, rate: str, out_path: Path
+) -> tuple[Path | None, list[float]]:
+    """逐段合成语音并返回每段精确时长，用于画面与音频严格对齐。
+
+    返回 (合并后的音频路径, 每段时长列表)。任何一段失败都整体回退 None，
+    让调用方降级为无声视频（保持行为一致）。
+
+    段与幻灯片一一对应：segments[i] 对应 slide[i]，画面按 durations[i] 停留，
+    从根因上解决「音频先讲、画面后跳」的错位。
+    """
+    import subprocess
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    seg_dir = out_path.parent / "tts_segments"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    seg_paths: list[Path] = []
+    durations: list[float] = []
+
+    for i, text in enumerate(segments, 1):
+        if not text or not text.strip():
+            # 空段给一个极短静音，保持段数对齐
+            seg = seg_dir / f"seg_{i:02d}.mp3"
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                 "-t", "0.6", "-c:a", "libmp3lame", str(seg)],
+                capture_output=True, text=True,
+            )
+            seg_paths.append(seg)
+            durations.append(0.6)
+            continue
+        seg = seg_dir / f"seg_{i:02d}.mp3"
+        if not synthesize(text, voice, rate, seg):
+            log.warning("第 %d 段 TTS 失败，整体降级为无声视频", i)
+            return None, []
+        d = _probe_duration(seg)
+        seg_paths.append(seg)
+        durations.append(d)
+
+    # 拼接所有段为一个完整音频（concat demuxer，无重编码）
+    concat_txt = seg_dir / "concat.txt"
+    concat_txt.write_text(
+        "\n".join(f"file '{p.as_posix()}'" for p in seg_paths), encoding="utf-8"
+    )
+    # 统一重编码为 24kHz/mono，避免各段 mp3 编码参数差异导致 concat 后时长错乱
+    r = subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+         "-ar", "24000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k", str(out_path)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0 or not out_path.exists():
+        log.warning("分段音频拼接失败，降级为无声视频：%s", (r.stderr or "")[-300:])
+        return None, []
+    log.info("分段 TTS 完成：%d 段，时长=%s", len(durations), [round(x, 1) for x in durations])
+    return out_path, durations

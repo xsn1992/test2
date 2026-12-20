@@ -179,13 +179,28 @@ def _normalize(obj: dict) -> dict:
 
 
 def _clean_speech(text: str) -> str:
-    """清理 DeepSeek 联网搜索留下的引用角标（- 1 - 3、[1]、¹ 等）。"""
-    # DeepSeek 联网回答会在句尾插入 "- 1 - 3" 形式的引用标记，单独成行或跟在句中
-    text = re.sub(r"(?:\s*[-—–]\s*\d+\s*){2,}", "", text)  # "- 1 - 3 - 5"
+    """清理 DeepSeek 联网搜索留下的引用角标与孤立的数字/符号残留。
+
+    实测残留有三种：
+      1) "- 1 - 3" 连续引用角标；
+      2) 句尾的 ".-" / "。" 后跟单个横杠（如「…小幅收高.-」）；
+      3) 独占一行的孤立数字（如「49」）或单个横杠——这是引用角标被拆行后的残渣。
+    """
+    # 1) 连续引用角标 "- 1 - 3 - 5"
+    text = re.sub(r"(?:\s*[-—–]\s*\d+\s*){2,}", "", text)
     text = re.sub(r"\[\d+\]", "", text)  # [1]
-    text = re.sub(r"(?m)^\s*[-—–]\s*\d+\s*$", "", text)  # 独占一行的 "- 8"
-    # 清理因此产生的多余空行和行尾孤立符号
+    text = re.sub(r"[¹²³⁴⁵⁶⁷⁸⁹⁰]+", "", text)  # 上标角标
+    # 2) 句尾/标点后紧跟的孤立横杠（.- / 。- / ，- 等），以及句尾连着的小横杠
+    text = re.sub(r"([。！？，、；：])\s*[-—–]\s*(?=\n|$)", r"\1", text)
+    text = re.sub(r"\s*[-—–]\s*(?=\n|$)", "", text)
+    # 3) 独占一行的孤立数字（1～3 位，常见引用序号残渣，如「49」）或单个横杠。
+    #    只删行内容、保留该行换行（变成空行），避免把上下两段粘连成一段。
+    text = re.sub(r"(?m)^\s*\d{1,3}\s*$", "", text)
+    text = re.sub(r"(?m)^\s*[-—–]\s*\d{0,3}\s*$", "", text)
+    # 4) 清理因此产生的多余空行和行尾空白/重复标点
     text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"([。！？])\1+", r"\1", text)  # 重复句号
+    text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -221,7 +236,7 @@ def _plain_text_to_result(text: str) -> dict:
         "cover_title": headline[:12],
         "highlights": highlights,
         "sections": sections,
-        "disclaimer": "以上内容仅为公开市场信息梳理与知识分享，不构成任何投资建议。市场有风险，投资需谨慎。",
+        "disclaimer": "仅为系统个人操作建议，不构成任何投资建议。以上内容仅为公开市场信息梳理与知识分享，市场有风险，投资需谨慎。",
     }
 
 
