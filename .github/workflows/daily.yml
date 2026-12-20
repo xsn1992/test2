@@ -75,11 +75,14 @@ jobs:
         if: runner.os == 'Linux' && (github.event.inputs.use_warp == '1' || vars.USE_WARP == '1')
         id: warp
         shell: bash
+        timeout-minutes: 8
         env:
           WARP_CONF_B64: ${{ secrets.WARP_CONF_B64 }}
+          DEBIAN_FRONTEND: noninteractive
         run: |
           echo "原始出口 IP: $(curl -s --max-time 15 https://api.ipify.org || echo unknown)"
-          sudo apt-get install -y -qq wireguard resolvconf
+          # 强制非交互 + 硬超时，防止 resolvconf/tzdata 弹 debconf 交互导致永久卡住
+          timeout 180 sudo apt-get install -y -qq wireguard resolvconf || echo "apt-get 超时/失败，继续尝试"
           pip install -q cryptography
           # 优先复用已保存的固定密钥（Secret WARP_CONF_B64），避免每次重复注册。
           # 首次运行 Secret 为空时，现场注册一次，warp.py 会把配置 base64 打到日志供保存。
@@ -88,7 +91,7 @@ jobs:
           else
             echo "未找到固定密钥，现场注册一次（日志会打印 WARP_CONF_B64 供保存）"
             rm -f warp.conf
-            if ! python -m src.warp; then
+            if ! timeout 180 python -m src.warp; then
               echo "WARP 注册失败，本轮不启用代理，继续用默认出口"
               echo "warp_enabled=0" >> $GITHUB_OUTPUT
               exit 0

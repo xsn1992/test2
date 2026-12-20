@@ -11,3 +11,7 @@ _test_*.py
 _diag_*.py
 _diag_*.png
 *.zip
+# WARP 固定密钥本地备份：含明文私钥，只存 GitHub Secret，绝不入库
+warp.conf
+warp_account.json
+WARP_CONF_B64_backup.txt
