@@ -24,14 +24,21 @@ async def _synth_with_timings(
       {"start": 秒, "end": 秒, "text": 该词文本}
     时间相对本段音频起点。用于画面逐句高亮字幕。
     """
-    communicate = edge_tts.Communicate(text, voice, rate=rate)
+    # edge-tts 7.x 默认只发 SentenceBoundary，必须显式要 WordBoundary 才有词级时间轴；
+    # 老版本（<7）没有 boundary 参数但默认就是词级，做兼容降级。
+    try:
+        communicate = edge_tts.Communicate(
+            text, voice, rate=rate, boundary="WordBoundary"
+        )
+    except TypeError:
+        communicate = edge_tts.Communicate(text, voice, rate=rate)
     audio = bytearray()
     boundaries: list[dict] = []
     async for chunk in communicate.stream():
         ctype = chunk.get("type")
         if ctype == "audio":
             audio.extend(chunk.get("data", b""))
-        elif ctype == "WordBoundary":
+        elif ctype in ("WordBoundary", "SentenceBoundary"):
             off = float(chunk.get("offset", 0) or 0) / 1e7
             dur = float(chunk.get("duration", 0) or 0) / 1e7
             txt = (chunk.get("text") or "").strip()
