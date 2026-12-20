@@ -40,6 +40,12 @@ on:
         default: '0'
         type: choice
         options: ['0', '1']
+      refresh_warp_key:
+        description: '云端重新注册 WARP 新账号（忽略已有 Secret，日志打印新 WARP_CONF_B64 供保存）'
+        required: false
+        default: '0'
+        type: choice
+        options: ['0', '1']
 
 permissions:
   contents: write      # 需要写 release 上传视频
@@ -84,6 +90,7 @@ jobs:
         timeout-minutes: 8
         env:
           WARP_CONF_B64: ${{ secrets.WARP_CONF_B64 }}
+          REFRESH_WARP_KEY: ${{ github.event.inputs.refresh_warp_key || '0' }}
           DEBIAN_FRONTEND: noninteractive
         run: |
           # ===== 彻底规避 WARP 步骤卡死（已出现两次）=====
@@ -104,7 +111,17 @@ jobs:
               wireguard-tools || echo "[warp] apt-get 超时/失败，继续尝试"
           fi
           # 优先复用已保存的固定密钥（Secret WARP_CONF_B64），避免每次重复注册。
-          if [ -n "$WARP_CONF_B64" ] && echo "$WARP_CONF_B64" | base64 -d > warp.conf 2>/dev/null && [ -s warp.conf ]; then
+          # refresh_warp_key=1 时忽略已有 Secret，强制云端重新注册一个新 WARP 账号，
+          # 并把新配置 base64 打到日志（WARP_CONF_B64_BEGIN/END），供保存为新的 Secret。
+          if [ "$REFRESH_WARP_KEY" = "1" ]; then
+            echo "[warp] refresh_warp_key=1，强制云端重新注册新 WARP 账号（忽略已有 Secret）"
+            rm -f warp.conf
+            if ! timeout -k 10 120 python -m src.warp; then
+              echo "[warp] 注册失败，本轮不启用代理，继续用默认出口"
+              echo "warp_enabled=0" >> $GITHUB_OUTPUT
+              exit 0
+            fi
+          elif [ -n "$WARP_CONF_B64" ] && echo "$WARP_CONF_B64" | base64 -d > warp.conf 2>/dev/null && [ -s warp.conf ]; then
             echo "[warp] 使用已保存的 WARP 固定密钥（Secret WARP_CONF_B64）"
           else
             echo "[warp] 未找到固定密钥，现场注册一次（日志会打印 WARP_CONF_B64 供保存）"
