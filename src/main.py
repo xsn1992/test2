@@ -8,6 +8,7 @@ import os
 import random
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import yaml
@@ -18,7 +19,8 @@ sys.path.insert(0, str(ROOT))
 from src.analyze import analyze, is_login_failure  # noqa: E402
 from src.host import upload_to_release  # noqa: E402
 from src.llm import LLMError  # noqa: E402
-from src.market import fetch_all  # noqa: E402
+# 行情抓取已停用：模型自带联网搜索，自己检索实时行情（更全更新）。
+# src/market.py 保留不删，将来若需本地快照可重新启用。
 from src.notify import notify_all  # noqa: E402
 from src.render_video import (  # noqa: E402
     audio_duration,
@@ -61,8 +63,13 @@ def main() -> int:
     env = dict(os.environ)
 
     dt = now_bj()
-    date_str = dt.strftime("%Y-%m-%d")
     slot = args.slot or detect_slot(dt)
+    # 晚报 23:00 触发，GitHub cron 偶发延迟跨过午夜时把日期/星期回退到计划当天，
+    # 避免 release tag 与标题日期错成次日（slot 由 workflow 按 cron 反推，不受影响）
+    if slot == "evening" and dt.hour < 6:
+        dt = dt - timedelta(days=1)
+        log.info("晚报跨零点运行，日期回退到计划当天：%s", dt.strftime("%Y-%m-%d"))
+    date_str = dt.strftime("%Y-%m-%d")
     mode = args.mode or detect_mode(dt)
     label = slot_label(slot, mode)
     log.info("时段：%s（%s），日期：%s", label, mode, date_str)
@@ -77,19 +84,11 @@ def main() -> int:
     out_dir = ROOT / "output" / f"{date_str}_{slot}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # ---------- 1) 抓行情（网关不支持联网搜索，必须自己取数） ----------
-    try:
-        data = fetch_all(date_str)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("行情抓取整体异常，降级为无行情快照：%s", exc)
-        data = {}
-    if data.get("indices"):
-        log.info(
-            "行情快照：%s",
-            [f"{i.get('name', '')} {float(i.get('pct', 0)):+.2f}%" for i in data["indices"]],
-        )
-    else:
-        log.warning("未取到行情数据，将让模型做定性描述")
+    # ---------- 1) 行情抓取已停用 ----------
+    # 早先的注释是「网关不支持联网搜索，必须自己取数」，现在链路走 DeepSeek 网页版并强制开启
+    # 「联网搜索 + 深度思考」，模型自己检索实时行情更全更新；本地快照其实早已不再注入提示词
+    # （见 src/prompts.py build_user_prompt），东财接口还经常 502/超时白等约 70 秒，故直接跳过。
+    data = None
 
     # ---------- 2) 大模型写稿 ----------
     llm_cfg = {

@@ -101,7 +101,7 @@ def sanitize_payload(payload: dict, platform: str = "douyin") -> tuple[dict, lis
         if new.get(field):
             cleaned, ch = _clean_text(new[field])
             if not cleaned:
-                cleaned = "收盘复盘" if field == "cover_title" else "今日市场收盘复盘"
+                cleaned = "市场复盘" if field == "cover_title" else "今日市场复盘"
             new[field] = cleaned
             all_changes.extend(ch)
 

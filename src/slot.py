@@ -10,7 +10,7 @@ WEEKDAY_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周�
 SLOT_LABEL_TRADING = {
     "morning": "早盘前瞻",
     "noon": "午间点评",
-    "evening": "收盘复盘",
+    "evening": "晚间复盘",
 }
 
 SLOT_LABEL_WEEKEND = {

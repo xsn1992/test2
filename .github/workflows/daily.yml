@@ -7,7 +7,7 @@ on:
     # 周一到周五自动判定为「交易日」点评 A 股；周六周日自动判定为「周末」点评外围+政策
     - cron: '0 1 * * *'       # 09:00 北京时间 早报
     - cron: '0 4 * * *'       # 12:00 北京时间 午报
-    - cron: '0 10 * * *'      # 18:00 北京时间 晚报
+    - cron: '0 15 * * *'      # 23:00 北京时间 晚间复盘（美股已开盘：夏令时21:30/冬令时22:30）
   workflow_dispatch:
     inputs:
       slot:
@@ -216,7 +216,7 @@ jobs:
             case "$EVENT_SCHEDULE" in
               "0 1 * * *")  SLOT="morning" ;;
               "0 4 * * *")  SLOT="noon" ;;
-              "0 10 * * *") SLOT="evening" ;;
+              "0 15 * * *") SLOT="evening" ;;
             esac
           fi
           EXTRA=""
