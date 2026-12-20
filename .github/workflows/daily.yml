@@ -34,6 +34,12 @@ on:
         default: '0'
         type: choice
         options: ['0', '1']
+      probe_only:
+        description: '基础设施探针：只验证 WARP 步骤，不碰 Playwright/DeepSeek（防风控）'
+        required: false
+        default: '0'
+        type: choice
+        options: ['0', '1']
 
 permissions:
   contents: write      # 需要写 release 上传视频
@@ -126,12 +132,14 @@ jobs:
           echo "warp_enabled=1" >> $GITHUB_OUTPUT
 
       - name: 安装 Playwright 浏览器
+        # 探针模式跳过（不碰 DeepSeek，防网页风控）
+        if: inputs.probe_only != '1'
         # 失败也不中断：deepseek_web 会报错并自动回退 api
         continue-on-error: true
         run: playwright install --with-deps chromium
 
       - name: 还原 DeepSeek 登录态（provider=deepseek_web 时需要）
-        if: env.DEEPSEEK_STATE_B64 != ''
+        if: inputs.probe_only != '1' && env.DEEPSEEK_STATE_B64 != ''
         shell: bash
         # 兼容两种格式：gzip+base64（推荐，登录态大时用）和明文 base64。
         # 先按 gzip 尝试，失败再按明文；两者都失败就删掉坏文件，让 deepseek_web 告警 + 回退 api。
@@ -149,6 +157,7 @@ jobs:
           fi
 
       - name: 运行主流程
+        if: inputs.probe_only != '1'
         shell: bash
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
@@ -189,7 +198,7 @@ jobs:
           python -m src.main $EXTRA
 
       - name: 上传产物
-        if: always()
+        if: always() && inputs.probe_only != '1'
         uses: actions/upload-artifact@v4
         with:
           name: video-output
