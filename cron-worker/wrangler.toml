@@ -1,0 +1,19 @@
+# Cloudflare Worker 部署配置（必须用 wrangler 部署，cron triggers 才会真正生效）
+# 部署命令（在 cron-worker 目录下）：
+#   CLOUDFLARE_API_TOKEN=<token> CLOUDFLARE_ACCOUNT_ID=<account_id> npx wrangler deploy
+# 注意：不要用裸 API 的 PUT /workers/scripts/{name}/schedules 去设 cron——
+# 接口会返回 success、GET 也能查到，但 cron 实际不会被调度（实测 0 次调用）。
+name = "market-briefing-cron"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+[triggers]
+# 全部按「每天」触发，具体是工作日还是周日由 worker.js 按 UTC 星期过滤
+# （Cloudflare cron 的 day-of-week 语义 1=周日，与标准 0=周日 不一致，故不用）
+crons = [
+  "0 1 * * *",   # 周一~周五 01:00 UTC → 北京 09:00 早报
+  "0 4 * * *",   # 周一~周五 04:00 UTC → 北京 12:00 午报
+  "0 15 * * *",  # 周一~周五 15:00 UTC → 北京 23:00 晚间复盘
+  "0 13 * * *",  # 周日 13:00 UTC → 北京 21:00 周末晚报
+]

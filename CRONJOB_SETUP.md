@@ -1,4 +1,4 @@
-# 定时触发配置（cron-job.org）
+# 定时触发配置（Cloudflare Worker）
 
 ## 为什么要换掉 GitHub 自带定时
 
@@ -13,74 +13,97 @@ GitHub Actions 的 `schedule` 事件是"进队列"而不是"准时执行"。2026
 | 12-20 09:00 早报 | 12-20 13:51 | +4h51m |
 | 12-20 周日 21:00 晚报 | 12-21 01:38（还卡死被取消） | +4h38m |
 
-所以 workflow 里已移除 `schedule`，改由 **cron-job.org** 在固定时间调用 GitHub API 的
-`workflow_dispatch`（即时触发，实测 1 分钟内开跑）。
+所以 workflow 里已移除 `schedule`，改由 **Cloudflare Worker 的 Cron Trigger** 在固定时间调用
+GitHub API 的 `workflow_dispatch`（即时触发，实测 1 分钟内开跑）。
 
 ---
 
-## 第一步：创建一个只用于触发的 GitHub Token（推荐 fine-grained）
+## 架构
 
-1. GitHub 右上头像 → **Settings** → **Developer settings** → **Personal access tokens** → **Fine-grained tokens** → **Generate new token**
-2. 填写：
-   - Token name：`cron-job-trigger`
-   - Expiration：`90 days`（到期前重新生成并替换，或选更长）
-   - Repository access：**Only select repositories** → 勾选 `xsn1992/test2`
-   - Permissions → Repository permissions → **Actions: Read and write**（其余保持默认）
-3. 生成后复制 `github_pat_...`（只显示一次）。
+```
+Cloudflare Cron Trigger（每天 4 个整点 UTC）
+  └─ worker.js scheduled() 按 UTC 星期过滤
+       ├─ 周一~周五 01:00 UTC → slot=morning  （北京 09:00 早报）
+       ├─ 周一~周五 04:00 UTC → slot=noon     （北京 12:00 午报）
+       ├─ 周一~周五 15:00 UTC → slot=evening  （北京 23:00 晚间复盘）
+       └─ 周日      13:00 UTC → slot=evening  （北京 21:00 周末晚报）
+  └─ POST https://api.github.com/repos/xsn1992/test2/actions/workflows/daily.yml/dispatches
+```
 
-> 用 fine-grained token 是因为它只能触发这一个仓库的 Actions，即使泄露也看不到代码和 Secrets。
-> 之前的 classic token（`ghp_...`）权限过大，建议尽快在 Settings 里吊销。
+- 账号：`271a930810c8b2704e1c6e14e50216fd`，Worker 名：`market-briefing-cron`
+- 子域：`market-briefing-cron.zzzaa301.workers.dev`（国内网络不可直连，不影响 cron）
+- Secret：`GH_TOKEN`（GitHub token，需要 `xsn1992/test2` 的 Actions: Read and write）
+- 文件：`cron-worker/worker.js` + `cron-worker/wrangler.toml`
+
+> **cron 为什么全用「每天」而不是 `* * 1-5`**：Cloudflare cron 的 day-of-week 语义是
+> `1=周日`（与标准 `0=周日` 不一致），直接写星期容易踩坑，所以改成每天触发、由
+> `worker.js` 按 `event.scheduledTime` 的 UTC 星期过滤后决定跳过/触发。
 
 ---
 
-## 第二步：在 cron-job.org 建 4 个定时任务
+## 部署 / 修改流程（重要）
 
-注册并登录 <https://cron-job.org> → **Cronjobs** → **Create cronjob**，每个任务按下面填。
+**必须用 wrangler 部署**，不要用裸 API 设 cron：
 
-**通用配置（4 个任务都一样）：**
+```bash
+cd cron-worker
+CLOUDFLARE_API_TOKEN=<token> CLOUDFLARE_ACCOUNT_ID=271a930810c8b2704e1c6e14e50216fd \
+  npx wrangler deploy
+```
 
-- URL：
-  ```
-  https://api.github.com/repos/xsn1992/test2/actions/workflows/daily.yml/dispatches
-  ```
-- **Advanced** → Request method：`POST`
-- **Advanced** → Headers（逐条添加）：
-  | Key | Value |
-  |---|---|
-  | `Authorization` | `Bearer 你的github_pat_...` |
-  | `Accept` | `application/vnd.github+json` |
-  | `Content-Type` | `application/json` |
-- **Advanced** → Timezone：`UTC`（如果界面没有时区选项，就按 UTC 表达式填）
-- 调度方式选 **User-defined / cron expression**，按下表填 cron 和 Request body。
+成功后输出里应看到：
 
-**4 个任务：**
+```
+Deployed market-briefing-cron triggers
+  schedule: 0 1 * * *
+  schedule: 0 4 * * *
+  schedule: 0 15 * * *
+  schedule: 0 13 * * *
+```
 
-| 标题 | cron（UTC） | 对应北京时间 | Request body |
-|---|---|---|---|
-| 早报 | `0 1 * * 1-5` | 周一~周五 09:00 | `{"ref":"main","inputs":{"slot":"morning","use_warp":"1","probe_only":"0","visual_test":"0","force_login":"0","refresh_warp_key":"0"}}` |
-| 午报 | `0 4 * * 1-5` | 周一~周五 12:00 | `{"ref":"main","inputs":{"slot":"noon","use_warp":"1","probe_only":"0","visual_test":"0","force_login":"0","refresh_warp_key":"0"}}` |
-| 晚间复盘 | `0 15 * * 1-5` | 周一~周五 23:00 | `{"ref":"main","inputs":{"slot":"evening","use_warp":"1","probe_only":"0","visual_test":"0","force_login":"0","refresh_warp_key":"0"}}` |
-| 周末晚报 | `0 13 * * 0` | 周日 21:00 | `{"ref":"main","inputs":{"slot":"evening","use_warp":"1","probe_only":"0","visual_test":"0","force_login":"0","refresh_warp_key":"0"}}` |
+> **踩过的坑**：用裸 API `PUT /accounts/{acc}/workers/scripts/{name}/schedules` 设 cron 时，
+> 接口返回 `success: true`、`GET .../schedules` 也能查到 cron，但 Cloudflare 实际
+> **一次都不会调度**（实测该 Worker 创建后 0 次调用；对照账号里 Dashboard 部署的
+> `cloud-mail` 整点准时触发）。改用 `wrangler deploy`（会输出 "Deployed ... triggers"）
+> 后，cron 立刻按时触发并成功触发 GitHub run。
 
-> 周末晚报 `mode` 留空即可：程序按北京时间自动判定周日为 `weekend`，标题自动是「周末晚报」。
-> 若 cron-job.org 界面要求时区选本地，就选 `Asia/Shanghai`，并把 cron 换成
-> `0 9 * * 1-5` / `0 12 * * 1-5` / `0 23 * * 1-5` / `0 21 * * 0`。
+首次部署（或重建 Worker）时还需要：
 
-**成功后**：GitHub API 返回 `204 No Content`（cron-job.org 的执行历史里能看到状态码 204）。
+1. 设置 Secret：
+   ```bash
+   printf '<github_token>' | npx wrangler secret put GH_TOKEN
+   ```
+   （或 API `PUT .../workers/scripts/market-briefing-cron/secrets`）
+2. `wrangler.toml` 里的 `[triggers] crons` 即为最终 cron 列表，改 cron 只需改该文件再 deploy。
 
 ---
 
 ## 验证
 
-- 在 cron-job.org 任务页面点 **Test run** 会**真的触发一次完整流程**（会调 DeepSeek 并推钉钉）。
-  想只验证触发链路、不碰 DeepSeek，可把 body 里的 `"probe_only":"0"` 临时改成 `"1"` 再 Test run，
-  测完改回 `0`。
-- 也可以看 GitHub Actions 页面：https://github.com/xsn1992/test2/actions
-  每次触发会出现一条 `workflow_dispatch` 记录，约 4~7 分钟跑完。
+1. 看 Cloudflare 调用记录（GraphQL `workersInvocationsAdaptive`，scriptName=`market-briefing-cron`），
+   对应整点后 1 分钟内应出现 `status: success` 的 invocation。
+2. 看 GitHub Actions：https://github.com/xsn1992/test2/actions
+   每次触发会出现一条 `workflow_dispatch` 记录。
+3. 想只验证触发链路、不碰 DeepSeek：临时把 `worker.js` 里 `dispatch(env, slot, false)`
+   改成 `true`（probe_only=1）并加一个测试 cron，验证完改回 `false` 再 deploy。
+   注意 probe run 里「安装 Playwright / 主流程 / 上传产物」都会被跳过，属于正常。
 
 ---
 
-## 备用：手动触发
+## 手动测试 Worker 的 HTTP 入口（可选）
+
+`worker.js` 的 `fetch` 入口可用来自动触发（需请求头 `X-Test-Key: <GH_TOKEN>`）：
+
+```
+GET https://market-briefing-cron.zzzaa301.workers.dev/?slot=noon&probe_only=1
+X-Test-Key: <GH_TOKEN>
+```
+
+（本地国内网络访问 workers.dev 会被 DNS 污染，需在海外网络/代理下测。）
+
+---
+
+## 备用：手动触发 GitHub Actions
 
 ```bash
 # 需要本机有 GH_TOKEN 环境变量
