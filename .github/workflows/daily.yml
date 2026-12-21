@@ -84,9 +84,19 @@ jobs:
 
       - name: 安装系统依赖（仅 Linux）
         if: runner.os == 'Linux'
+        shell: bash
+        timeout-minutes: 6
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-noto-cjk
+          # 输出重定向到文件 + timeout：避免 apt 子进程卡住时持有 stdout 拖死整个 step
+          timeout -k 5 120 sudo apt-get update -qq > /tmp/apt_update.log 2>&1 \
+            || { echo "[sys] apt-get update 超时/失败"; tail -n 10 /tmp/apt_update.log 2>/dev/null; }
+          timeout -k 5 180 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold \
+            -o DPkg::Lock::Timeout=60 \
+            ffmpeg fonts-noto-cjk > /tmp/apt_sys.log 2>&1 \
+            || { echo "[sys] apt-get install 超时/失败"; tail -n 15 /tmp/apt_sys.log 2>/dev/null; }
+          command -v ffmpeg >/dev/null 2>&1 && echo "[sys] ffmpeg 就绪" || echo "[sys] 警告：ffmpeg 未安装成功"
 
       - name: 安装 Python 依赖
         run: pip install -r requirements.txt
@@ -95,28 +105,34 @@ jobs:
         if: runner.os == 'Linux' && (github.event.inputs.use_warp == '1' || vars.USE_WARP == '1')
         id: warp
         shell: bash
-        timeout-minutes: 8
+        timeout-minutes: 6
         env:
           WARP_CONF_B64: ${{ secrets.WARP_CONF_B64 }}
           REFRESH_WARP_KEY: ${{ github.event.inputs.refresh_warp_key || '0' }}
           DEBIAN_FRONTEND: noninteractive
         run: |
-          # ===== 彻底规避 WARP 步骤卡死（已出现两次）=====
-          # 设计原则：这一步只做「起 WARP 隧道」这一件事，所有网络查询/展示全部删掉，
-          #           每条可能阻塞的命令都套 timeout，-k 强杀，绝不拖垮 job。
-          # 1) 不再查出口 IP（那是纯日志展示，且 WARP 起来后 curl 极易因路由/DNS 挂起，是卡死主因之一）
-          # 2) apt-get 只在 wg-quick 缺失时跑，且显式非交互 + conf 冲突自动选默认 + 120s 硬超时
-          # 3) pip 依赖已前移到 requirements.txt，本步不再 pip
-          # 4) 以 wg-quick up 成功为唯一判据
+          # ===== WARP 步骤防卡死（已出现 3 次，本次为第 3 次根因修复）=====
+          # 关键教训：所有可能阻塞/起子进程的命令都必须把输出重定向到文件，不能直接打到 stdout。
+          # 否则 timeout 杀掉父进程后，残留的孙进程（dpkg / wg-quick 子进程 / resolvconf）
+          # 仍持有 stdout 管道，GitHub runner 会一直等管道关闭 —— step 看起来一直 in_progress，
+          # 直到整个 job 超时被 cancelled（2026-12-20 周日 21:00 晚报就是这样挂掉的）。
+          # 每条命令都套 timeout -k（先 SIGTERM 再 SIGKILL），apt 额外加网络超时。
           if command -v wg-quick >/dev/null 2>&1; then
             echo "[warp] wg-quick 已预装，跳过 apt-get"
           else
-            echo "[warp] 安装 wireguard-tools（非交互 + conf 冲突自动选默认 + 120s 硬超时）"
-            timeout -k 10 120 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            echo "[warp] 安装 wireguard-tools（非交互 + 网络超时 + 90s 硬超时 + 输出重定向）"
+            if timeout -k 5 90 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
               -o Dpkg::Options::=--force-confdef \
               -o Dpkg::Options::=--force-confold \
-              -o DPkg::Lock::Timeout=60 \
-              wireguard-tools || echo "[warp] apt-get 超时/失败，继续尝试"
+              -o DPkg::Lock::Timeout=30 \
+              -o Acquire::http::Timeout=20 \
+              -o Acquire::Retries=1 \
+              wireguard-tools > /tmp/apt_warp.log 2>&1; then
+              echo "[warp] wireguard-tools 安装成功"
+            else
+              echo "[warp] apt-get 超时/失败，继续尝试（可能降级为不用代理）"
+              tail -n 10 /tmp/apt_warp.log 2>/dev/null || true
+            fi
           fi
           # 优先复用已保存的固定密钥（Secret WARP_CONF_B64），避免每次重复注册。
           # refresh_warp_key=1 时忽略已有 Secret，强制云端重新注册一个新 WARP 账号，
@@ -124,7 +140,9 @@ jobs:
           if [ "$REFRESH_WARP_KEY" = "1" ]; then
             echo "[warp] refresh_warp_key=1，强制云端重新注册新 WARP 账号（忽略已有 Secret）"
             rm -f warp.conf
-            if ! timeout -k 10 120 python -m src.warp; then
+            timeout -k 5 90 python -m src.warp > /tmp/warp_reg.log 2>&1 || true
+            cat /tmp/warp_reg.log 2>/dev/null || true
+            if [ ! -s warp.conf ]; then
               echo "[warp] 注册失败，本轮不启用代理，继续用默认出口"
               echo "warp_enabled=0" >> $GITHUB_OUTPUT
               exit 0
@@ -134,7 +152,9 @@ jobs:
           else
             echo "[warp] 未找到固定密钥，现场注册一次（日志会打印 WARP_CONF_B64 供保存）"
             rm -f warp.conf
-            if ! timeout -k 10 120 python -m src.warp; then
+            timeout -k 5 90 python -m src.warp > /tmp/warp_reg.log 2>&1 || true
+            cat /tmp/warp_reg.log 2>/dev/null || true
+            if [ ! -s warp.conf ]; then
               echo "[warp] 注册失败，本轮不启用代理，继续用默认出口"
               echo "warp_enabled=0" >> $GITHUB_OUTPUT
               exit 0
@@ -143,11 +163,13 @@ jobs:
           sudo mkdir -p /etc/wireguard
           sudo cp warp.conf /etc/wireguard/warp.conf
           sudo chmod 600 /etc/wireguard/warp.conf
-          if timeout -k 10 60 sudo wg-quick up warp; then
+          # wg-quick 输出重定向到文件；即使残留子进程持有文件句柄，也不会拖住 runner 收尾
+          if timeout -k 5 45 sudo wg-quick up warp > /tmp/wg_up.log 2>&1; then
             echo "[warp] 隧道已启动，warp_enabled=1"
             echo "warp_enabled=1" >> $GITHUB_OUTPUT
           else
             echo "[warp] wg-quick 启动超时/失败，本轮不启用代理，继续用默认出口"
+            tail -n 15 /tmp/wg_up.log 2>/dev/null || true
             echo "warp_enabled=0" >> $GITHUB_OUTPUT
           fi
 
