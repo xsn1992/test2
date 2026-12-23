@@ -108,78 +108,106 @@ jobs:
           REFRESH_WARP_KEY: ${{ github.event.inputs.refresh_warp_key || '0' }}
           DEBIAN_FRONTEND: noninteractive
         run: |
-          # ===== WARP 步骤防卡死（已出现 3 次，本次为第 3 次根因修复）=====
-          # 关键教训：所有可能阻塞/起子进程的命令都必须把输出重定向到文件，不能直接打到 stdout。
-          # 否则 timeout 杀掉父进程后，残留的孙进程（dpkg / wg-quick 子进程 / resolvconf）
-          # 仍持有 stdout 管道，GitHub runner 会一直等管道关闭 —— step 看起来一直 in_progress，
-          # 直到整个 job 超时被 cancelled（2026-12-20 周日 21:00 晚报就是这样挂掉的）。
-          # 每条命令都套 timeout -k（先 SIGTERM 再 SIGKILL），apt 额外加网络超时。
-          if command -v wg-quick >/dev/null 2>&1; then
-            echo "[warp] wg-quick 已预装，跳过 apt-get"
-          else
-            echo "[warp] 安装 wireguard-tools（非交互 + 网络超时 + 90s 硬超时 + 输出重定向）"
-            if timeout -k 5 90 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-              -o Dpkg::Options::=--force-confdef \
-              -o Dpkg::Options::=--force-confold \
-              -o DPkg::Lock::Timeout=30 \
-              -o Acquire::http::Timeout=20 \
-              -o Acquire::Retries=1 \
-              wireguard-tools > /tmp/apt_warp.log 2>&1; then
-              echo "[warp] wireguard-tools 安装成功"
+          # ===== WARP 步骤防卡死（2026-12-23 第 4 次修复：独立会话 + 看门狗）=====
+          # 历史：12-20 晚报、12-23 早报两次卡死 45 分钟被 cancelled（主流程没跑 → 用户收不到推送）。
+          # 前几次只做了「输出重定向 + timeout」，仍会挂：sudo 在 Ubuntu 默认 use_pty 下会给子命令
+          # 另开 session，timeout 的进程组信号打不到真正的孙进程；只要 step 还有子进程存活，
+          # runner 就会一直等它结束，timeout-minutes 也救不回来。
+          # 现在做法：
+          #   1) 所有实际逻辑放进 setsid 独立会话的子 shell，stdin/stdout/stderr 全重定向到日志文件
+          #      → 孙进程无论怎么残留，都拿不到 runner 的 stdout 管道；
+          #   2) 父 shell 只做看门狗轮询（最多 150 秒），超时按会话整组 SIGKILL；
+          #   3) 父 shell 永远 exit 0，保证后续步骤一定执行（WARP 只是可选优化，失败就直连）。
+          set +e
+          WARP_LOG=/tmp/warp_step.log
+          INNER_PID_FILE=/tmp/warp_inner.pid
+          : > "$WARP_LOG"
+          rm -f "$INNER_PID_FILE"
+          setsid bash -c '
+            echo $$ > /tmp/warp_inner.pid
+            set +e
+            if command -v wg-quick >/dev/null 2>&1; then
+              echo "[warp] wg-quick 已预装，跳过 apt-get"
             else
-              echo "[warp] apt-get 超时/失败，继续尝试（可能降级为不用代理）"
-              tail -n 10 /tmp/apt_warp.log 2>/dev/null || true
+              echo "[warp] 安装 wireguard-tools（非交互 + 网络超时 + 90s 硬超时）"
+              if timeout -k 5 90 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                -o Dpkg::Options::=--force-confdef \
+                -o Dpkg::Options::=--force-confold \
+                -o DPkg::Lock::Timeout=30 \
+                -o Acquire::http::Timeout=20 \
+                -o Acquire::Retries=1 \
+                wireguard-tools > /tmp/apt_warp.log 2>&1; then
+                echo "[warp] wireguard-tools 安装成功"
+              else
+                echo "[warp] apt-get 超时/失败，继续尝试（可能降级为不用代理）"
+                tail -n 10 /tmp/apt_warp.log 2>/dev/null
+              fi
             fi
-          fi
-          # 优先复用已保存的固定密钥（Secret WARP_CONF_B64），避免每次重复注册。
-          # refresh_warp_key=1 时忽略已有 Secret，强制云端重新注册一个新 WARP 账号，
-          # 并把新配置 base64 打到日志（WARP_CONF_B64_BEGIN/END），供保存为新的 Secret。
-          if [ "$REFRESH_WARP_KEY" = "1" ]; then
-            echo "[warp] refresh_warp_key=1，强制云端重新注册新 WARP 账号（忽略已有 Secret）"
-            rm -f warp.conf
-            timeout -k 5 90 python -m src.warp > /tmp/warp_reg.log 2>&1 || true
-            cat /tmp/warp_reg.log 2>/dev/null || true
+            # 优先复用已保存的固定密钥（Secret WARP_CONF_B64）；refresh_warp_key=1 时强制重新注册
+            if [ "$REFRESH_WARP_KEY" = "1" ]; then
+              echo "[warp] refresh_warp_key=1，强制云端重新注册新 WARP 账号（忽略已有 Secret）"
+              rm -f warp.conf
+              timeout -k 5 90 python -m src.warp > /tmp/warp_reg.log 2>&1
+              cat /tmp/warp_reg.log 2>/dev/null
+            elif [ -n "$WARP_CONF_B64" ] && echo "$WARP_CONF_B64" | base64 -d > warp.conf 2>/dev/null && [ -s warp.conf ]; then
+              echo "[warp] 使用已保存的 WARP 固定密钥（Secret WARP_CONF_B64）"
+            else
+              echo "[warp] 未找到固定密钥，现场注册一次（日志会打印 WARP_CONF_B64 供保存）"
+              rm -f warp.conf
+              timeout -k 5 90 python -m src.warp > /tmp/warp_reg.log 2>&1
+              cat /tmp/warp_reg.log 2>/dev/null
+            fi
             if [ ! -s warp.conf ]; then
               echo "[warp] 注册失败，本轮不启用代理，继续用默认出口"
-              echo "warp_enabled=0" >> $GITHUB_OUTPUT
+              echo "WARP_RESULT=0"
               exit 0
             fi
-          elif [ -n "$WARP_CONF_B64" ] && echo "$WARP_CONF_B64" | base64 -d > warp.conf 2>/dev/null && [ -s warp.conf ]; then
-            echo "[warp] 使用已保存的 WARP 固定密钥（Secret WARP_CONF_B64）"
-          else
-            echo "[warp] 未找到固定密钥，现场注册一次（日志会打印 WARP_CONF_B64 供保存）"
-            rm -f warp.conf
-            timeout -k 5 90 python -m src.warp > /tmp/warp_reg.log 2>&1 || true
-            cat /tmp/warp_reg.log 2>/dev/null || true
-            if [ ! -s warp.conf ]; then
-              echo "[warp] 注册失败，本轮不启用代理，继续用默认出口"
-              echo "warp_enabled=0" >> $GITHUB_OUTPUT
-              exit 0
+            sudo mkdir -p /etc/wireguard
+            sudo cp warp.conf /etc/wireguard/warp.conf
+            sudo chmod 600 /etc/wireguard/warp.conf
+            if timeout -k 5 45 sudo wg-quick up warp > /tmp/wg_up.log 2>&1; then
+              echo "[warp] 隧道已启动，warp_enabled=1"
+              echo "WARP_RESULT=1"
+            else
+              echo "[warp] wg-quick 启动超时/失败，本轮不启用代理，继续用默认出口"
+              tail -n 15 /tmp/wg_up.log 2>/dev/null
+              echo "WARP_RESULT=0"
             fi
+          ' > "$WARP_LOG" 2>&1 < /dev/null &
+          WPID=$!
+          # 看门狗：最多等 150 秒（正常流程 30~60 秒内结束）
+          for _ in $(seq 1 75); do
+            kill -0 "$WPID" 2>/dev/null || break
+            sleep 2
+          done
+          INNER_PID=$(cat "$INNER_PID_FILE" 2>/dev/null | tr -d " \r\n")
+          if [ -n "$INNER_PID" ] && kill -0 "$INNER_PID" 2>/dev/null; then
+            echo "[warp] 子流程超过 150s 未结束 → 整组强杀，不阻塞主流程"
+            kill -9 -"$INNER_PID" 2>/dev/null
+            pkill -9 -f "wg-quick up" 2>/dev/null
+            pkill -9 -f "apt-get install" 2>/dev/null
+            pkill -9 -f "src.warp" 2>/dev/null
           fi
-          sudo mkdir -p /etc/wireguard
-          sudo cp warp.conf /etc/wireguard/warp.conf
-          sudo chmod 600 /etc/wireguard/warp.conf
-          # wg-quick 输出重定向到文件；即使残留子进程持有文件句柄，也不会拖住 runner 收尾
-          if timeout -k 5 45 sudo wg-quick up warp > /tmp/wg_up.log 2>&1; then
-            echo "[warp] 隧道已启动，warp_enabled=1"
-            echo "warp_enabled=1" >> $GITHUB_OUTPUT
+          cat "$WARP_LOG" 2>/dev/null
+          if grep -q "^WARP_RESULT=1$" "$WARP_LOG" 2>/dev/null; then
+            echo "warp_enabled=1" >> "$GITHUB_OUTPUT"
           else
-            echo "[warp] wg-quick 启动超时/失败，本轮不启用代理，继续用默认出口"
-            tail -n 15 /tmp/wg_up.log 2>/dev/null || true
-            echo "warp_enabled=0" >> $GITHUB_OUTPUT
+            echo "warp_enabled=0" >> "$GITHUB_OUTPUT"
           fi
+          exit 0
 
       - name: 安装 Playwright 浏览器
         # 探针/视觉自检模式跳过（不碰 DeepSeek，防网页风控）
         if: inputs.probe_only != '1' && inputs.visual_test != '1'
         # 失败也不中断：deepseek_web 会报错并自动回退 api
         continue-on-error: true
+        timeout-minutes: 8
         run: playwright install --with-deps chromium
 
       - name: 还原 DeepSeek 登录态（provider=deepseek_web 时需要）
         if: inputs.probe_only != '1' && inputs.visual_test != '1' && env.DEEPSEEK_STATE_B64 != ''
         shell: bash
+        timeout-minutes: 2
         # 兼容两种格式：gzip+base64（推荐，登录态大时用）和明文 base64。
         # 先按 gzip 尝试，失败再按明文；两者都失败就删掉坏文件，让 deepseek_web 告警 + 回退 api。
         run: |
@@ -198,6 +226,7 @@ jobs:
       - name: 视觉链路自检（样例文案 TTS + 动效出片，不碰 DeepSeek）
         if: inputs.visual_test == '1'
         shell: bash
+        timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
@@ -208,6 +237,7 @@ jobs:
       - name: 运行主流程
         if: inputs.probe_only != '1' && inputs.visual_test != '1'
         shell: bash
+        timeout-minutes: 22
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
@@ -249,6 +279,7 @@ jobs:
 
       - name: 上传产物
         if: always() && inputs.probe_only != '1'
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: video-output
