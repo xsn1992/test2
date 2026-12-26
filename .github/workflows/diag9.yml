@@ -1,0 +1,56 @@
+name: diag9
+
+on:
+  workflow_dispatch:
+
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: probe
+        env:
+          WARP_CONF_B64: ${{ secrets.WARP_CONF_B64 }}
+          TESTVAR: hello-keep
+        run: |
+          set +e
+          echo "--- id ---"
+          id
+          sudo -n id
+          echo "--- root 读 runner 600/644 文件 ---"
+          echo secret600 > /tmp/perm600.conf; chmod 600 /tmp/perm600.conf
+          echo secret644 > /tmp/perm644.conf; chmod 644 /tmp/perm644.conf
+          ls -l /tmp/perm600.conf /tmp/perm644.conf
+          sudo -n sh -c 'cat /tmp/perm600.conf; echo rc600=$?; cat /tmp/perm644.conf; echo rc644=$?'
+          echo "--- sudo env ---"
+          sudo -n env FOO=bar sh -c 'echo FOO=$FOO'
+          echo "--- warp_setup ---"
+          timeout -k 5 120 python3 -m src.warp_setup > /tmp/warp_step.log 2>&1
+          cat /tmp/warp_step.log
+          echo "--- netns trace ---"
+          sudo -n ip netns exec warpns curl -sS --max-time 12 https://www.cloudflare.com/cdn-cgi/trace | grep -E "^(ip|warp|loc)="
+          echo "--- host trace ---"
+          curl -sS --max-time 12 https://www.cloudflare.com/cdn-cgi/trace | grep -E "^(ip|warp|loc)="
+          echo "--- env file wrapper ---"
+          PYBIN="$(command -v python)"
+          echo "PYBIN=$PYBIN"
+          python - <<'PY'
+import base64, os
+raw = b"\0".join(f"{k}={v}".encode() for k, v in os.environ.items())
+open("/tmp/warp_env.b64", "w").write(base64.b64encode(raw).decode())
+PY
+          chmod 644 /tmp/warp_env.b64
+          sudo -n ip netns exec warpns "$PYBIN" -c '
+import base64, os, sys
+raw = base64.b64decode(open("/tmp/warp_env.b64", "rb").read())
+for item in raw.split(b"\0"):
+    if b"=" in item:
+        k, v = item.split(b"=", 1)
+        os.environ[k.decode()] = v.decode()
+print("TESTVAR=", os.environ.get("TESTVAR"), "PATH_ok=", "hostedtoolcache" in os.environ.get("PATH", ""), "HOME=", os.environ.get("HOME"), "exe=", sys.executable)
+'
+          rm -f /tmp/warp_env.b64
+          echo "--- done ---"
+          exit 0

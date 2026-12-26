@@ -37,19 +37,19 @@ from pathlib import Path
 READY_FILE = Path("/tmp/warp_ready")
 NETNS = "warpns"
 IFACE = "warp"
-WG_TMP_CONF = "/tmp/warp_wg.conf"
 
 
 def log(msg: str) -> None:
     print(f"[warp] {msg}", flush=True)
 
 
-def run(cmd: list[str], timeout: int, env: dict | None = None, cwd: str | None = None):
+def run(cmd: list[str], timeout: int, env: dict | None = None, cwd: str | None = None,
+        input_text: str | None = None):
     """执行命令，超时按进程组 SIGKILL。返回 (returncode, 输出文本)。"""
     try:
         p = subprocess.Popen(
             cmd,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -61,7 +61,7 @@ def run(cmd: list[str], timeout: int, env: dict | None = None, cwd: str | None =
     except Exception as exc:  # noqa: BLE001
         return 127, f"启动失败：{exc}"
     try:
-        out, _ = p.communicate(timeout=timeout)
+        out, _ = p.communicate(input=input_text, timeout=timeout)
         return p.returncode, out or ""
     except subprocess.TimeoutExpired:
         try:
@@ -155,8 +155,6 @@ def _parse_conf(text: str) -> tuple[str, list[str], list[str]]:
 def _setup_netns(priv: str, addrs: list[str], peer: list[str]) -> bool:
     """在独立 netns 内起 WARP，不动主机路由。"""
     wg_conf = f"[Interface]\nPrivateKey = {priv}\n\n[Peer]\n" + "\n".join(peer) + "\n"
-    Path(WG_TMP_CONF).write_text(wg_conf)
-    run(["chmod", "600", WG_TMP_CONF], timeout=5)
 
     # netns 与 lo
     rc, out = run(["sudo", "-n", "ip", "netns", "add", NETNS], timeout=10)
@@ -168,19 +166,21 @@ def _setup_netns(priv: str, addrs: list[str], peer: list[str]) -> bool:
     run(["sudo", "-n", "ip", "link", "del", IFACE], timeout=8)
     run(["sudo", "-n", "ip", "-n", NETNS, "link", "del", IFACE], timeout=8)
 
+    # wg setconf 经 /dev/stdin 传入配置：不落盘，也不依赖 root 读取 runner 用户文件
+    # （实测 sudo -n ip netns exec ... wg setconf warp /tmp/xxx.conf 会 fopen: Permission denied）
     steps = [
-        (["sudo", "-n", "ip", "link", "add", IFACE, "type", "wireguard"], 10, "建 wireguard 接口"),
-        (["sudo", "-n", "ip", "link", "set", IFACE, "netns", NETNS], 10, "移入 netns"),
-        (["sudo", "-n", "ip", "netns", "exec", NETNS, "wg", "setconf", IFACE, WG_TMP_CONF], 10, "wg setconf"),
+        (["sudo", "-n", "ip", "link", "add", IFACE, "type", "wireguard"], 10, "建 wireguard 接口", None),
+        (["sudo", "-n", "ip", "link", "set", IFACE, "netns", NETNS], 10, "移入 netns", None),
+        (["sudo", "-n", "ip", "netns", "exec", NETNS, "wg", "setconf", IFACE, "/dev/stdin"], 10, "wg setconf", wg_conf),
     ]
     for addr in addrs:
-        steps.append((["sudo", "-n", "ip", "-n", NETNS, "addr", "add", addr, "dev", IFACE], 10, f"addr {addr}"))
+        steps.append((["sudo", "-n", "ip", "-n", NETNS, "addr", "add", addr, "dev", IFACE], 10, f"addr {addr}", None))
     steps += [
-        (["sudo", "-n", "ip", "-n", NETNS, "link", "set", "mtu", "1420", "up", "dev", IFACE], 10, "link up"),
-        (["sudo", "-n", "ip", "-n", NETNS, "route", "add", "default", "dev", IFACE], 10, "默认路由"),
+        (["sudo", "-n", "ip", "-n", NETNS, "link", "set", "mtu", "1420", "up", "dev", IFACE], 10, "link up", None),
+        (["sudo", "-n", "ip", "-n", NETNS, "route", "add", "default", "dev", IFACE], 10, "默认路由", None),
     ]
-    for cmd, t, desc in steps:
-        rc, out = run(cmd, timeout=t)
+    for cmd, t, desc, stdin_text in steps:
+        rc, out = run(cmd, timeout=t, input_text=stdin_text)
         if rc != 0:
             log(f"{desc} 失败 rc={rc} {out.strip()[:200]}")
             if desc in ("建 wireguard 接口", "移入 netns", "wg setconf", "link up", "默认路由"):

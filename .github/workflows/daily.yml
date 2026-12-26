@@ -266,12 +266,34 @@ jobs:
           # WARP 就绪则把主流程放进 warpns 走 WARP 出口（runner 自身连接仍在主机网络，不受影响）
           if [ "$(cat /tmp/warp_ready 2>/dev/null)" = "1" ] && sudo -n ip netns list 2>/dev/null | grep -q "^warpns"; then
             echo "主流程走 WARP netns"
-            sudo -n --preserve-env ip netns exec warpns python -m src.main $EXTRA
+            # 注意：Ubuntu 26.04 的 sudo 是 sudo-rs，不支持 --preserve-env（会提示 ignored 并丢光环境变量，
+            # 导致 PATH/HOME/Playwright 路径/各类密钥全部丢失）。所以先把当前步骤环境 base64 落盘
+            # （644，仅本机临时 runner 可见，用完即删），在 netns 内由 wrapper 还原全部环境变量，
+            # 再用同一个 python 解释器（绝对路径）运行 src.main。
+            PYBIN="$(command -v python)"
+            python - <<'PY'
+          import base64, os
+          raw = b"\0".join(f"{k}={v}".encode() for k, v in os.environ.items())
+          open("/tmp/warp_env.b64", "w").write(base64.b64encode(raw).decode())
+          PY
+            chmod 644 /tmp/warp_env.b64
+            sudo -n ip netns exec warpns "$PYBIN" -c '
+          import base64, os, runpy, sys
+          raw = base64.b64decode(open("/tmp/warp_env.b64", "rb").read())
+          for item in raw.split(b"\0"):
+              if b"=" in item:
+                  k, v = item.split(b"=", 1)
+                  os.environ[k.decode()] = v.decode()
+          sys.argv = ["src.main"] + sys.argv[1:]
+          runpy.run_module("src.main", run_name="__main__", alter_sys=True)
+          ' $EXTRA
+            RC=$?
+            rm -f /tmp/warp_env.b64
           else
             echo "主流程直连（未启用 WARP）"
             python -m src.main $EXTRA
+            RC=$?
           fi
-          RC=$?
           # 主流程以 root 在 netns 内运行，产出文件归属 root：改回 runner 以便上传 artifact
           sudo -n chown -R "$(id -u):$(id -g)" output 2>/dev/null || true
           exit $RC
