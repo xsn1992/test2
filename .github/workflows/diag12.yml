@@ -1,0 +1,47 @@
+name: diag12
+
+on:
+  workflow_dispatch:
+
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: probe
+        run: |
+          set +e
+          sudo -n apt-get update -qq > /tmp/apt.log 2>&1
+          sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends wireguard-tools >> /tmp/apt.log 2>&1
+          echo "apt rc=$?"
+          echo "--- apparmor check ---"
+          sudo -n aa-status 2>/dev/null | grep -i -E "wg|wireguard"
+          sudo -n ls /etc/apparmor.d/ 2>/dev/null | grep -i -E "wg|wireguard"
+          sudo -n sh -c 'cat /proc/self/attr/current; echo'
+          echo "--- wg basic ---"
+          sudo -n wg --version
+          sudo -n wg genkey >/dev/null 2>&1; echo "genkey rc=$?"
+          echo "--- setup ---"
+          KEY=$(wg genkey)
+          PUB=$(printf '%s' "$KEY" | wg pubkey)
+          CONF="[Interface]
+          PrivateKey = $KEY
+          [Peer]
+          PublicKey = $PUB
+          Endpoint = 162.159.192.1:2408
+          AllowedIPs = 0.0.0.0/0"
+          sudo -n ip link add warp2 type wireguard 2>&1
+          printf '%s\n' "$CONF" | sudo -n tee /tmp/root_wg.conf > /dev/null
+          sudo -n mkdir -p /etc/wireguard
+          printf '%s\n' "$CONF" | sudo -n tee /etc/wireguard/warp.conf > /dev/null
+          echo "--- strace /tmp path ---"
+          sudo -n strace -f -e trace=openat -o /tmp/st1.txt wg setconf warp2 /tmp/root_wg.conf 2>&1; echo rc=$?
+          sudo -n tail -8 /tmp/st1.txt
+          echo "--- setconf /etc/wireguard path ---"
+          sudo -n wg setconf warp2 /etc/wireguard/warp.conf 2>&1; echo rc=$?
+          echo "--- dmesg denied ---"
+          sudo -n dmesg 2>/dev/null | grep -i -E "DENIED|wg" | tail -10
+          echo "--- aa-exec unconfined ---"
+          sudo -n aa-exec -p unconfined -- wg setconf warp2 /tmp/root_wg.conf 2>&1; echo rc=$?
+          echo "--- done ---"
+          exit 0
