@@ -204,4 +204,8 @@ python gh_dispatch.py slot=noon use_warp=1 probe_only=0 visual_test=0 force_logi
 - diag12：`wg` 的 AppArmor profile 拒绝读 `/tmp`，`/etc/wireguard/*.conf` 放行。
 - diag13：netns 方案 setup 4.2s 完成，`WARP_ENABLED=1`，netns 出口 `warp=on`（走 IPv6 出口），
   主机默认路由不变、主机 trace `warp=off`。
-- diag14：完整主流程（netns + env wrapper + `--no-notify`）端到端验证。
+- diag14：netns + env wrapper 跑真实主流程（`--slot noon --mode weekend --no-notify`）：
+  WARP 3.1s 成功、`TESTVAR`/`HOME=/home/runner`/hostedtoolcache python 均保留、DeepSeek 网页版
+  走 WARP 登录并生成 1100 字稿件成功（该 run 自己漏装 ffmpeg 才在 TTS 步骤报错，daily.yml 有装）。
+- diag15：netns 内 `ffmpeg 8.0.1` 可执行、`edge-tts` 合成 28KB 音频成功。
+- 所有临时 `diag*.yml` 已从仓库删除，仓库只剩 `daily.yml`。
