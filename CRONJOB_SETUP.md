@@ -163,22 +163,45 @@ python gh_dispatch.py slot=noon use_warp=1 probe_only=0 visual_test=0 force_logi
   卡死的 run 恰好就是 in_progress，所以健康检查也没兜住。
 - Cloudflare Worker 本身没问题：两次触发都准时（15:00:09 触发成功），cron 调用记录正常。
 
-### 修复
-1. **WARP 彻底改成后台启动、永不阻塞**（`.github/workflows/daily.yml` + 新增 `src/warp_setup.py`）：
-   - 「启用 Cloudflare WARP」步骤只做 `nohup setsid python -m src.warp_setup &` 然后立刻 `exit 0`（<1 秒）；
-   - 新增独立步骤「等待 WARP 就绪」最多等 60 秒读 `/tmp/warp_ready`，超时/失败都 `exit 0` 继续；
-   - `src/warp_setup.py` 里每个外部命令都是 `subprocess + start_new_session + 超时 killpg`，
-     并关闭 `sudo use_pty`、用空壳 resolvconf 垫片跳过 DNS 配置；无论成功失败都会写 `/tmp/warp_ready`；
-   - 结论：WARP 成功、失败、还是卡死，都不会影响主流程执行（失败就直连，再不行回退 LLM API）。
-2. **Worker 健康检查升级**（cron 改为 `12,30 * * * *`）：
+### 修复（最终方案：WARP 起在独立 netns）
+1. **根因**：不是脚本死循环，而是 `wg-quick up` / 任何在**主机网络栈**里起 WARP 的方式都会改默认路由，
+   导致 GitHub runner 到 GitHub 的控制连接（源 IP 变化）被打断且不恢复 → 当前步骤永远 `in_progress`，
+   连 step 的 `timeout-minutes` 和 cancel 都失效，直到 job 40 分钟超时被 cancelled。
+   用临时 `diag*.yml` 实测：把 WARP 起在主机上（前台/后台/重定向 stdout 都一样），**后续步骤必然卡死**，
+   而起隧道本身只需 4~10 秒。
+2. **netns 方案**（`src/warp_setup.py` + `daily.yml` 主流程）：
+   - 新建 network namespace `warpns`，WireGuard 接口 `warp` 建在 netns 里，**主机默认路由完全不动**
+     （实测 setup 前后 `ip route show default` 一致，主机出口 `warp=off`）；
+   - netns 内需要一条底层出口发 wg 加密 UDP（否则路由回自己）：建 veth 对
+     `warpv0(host) ↔ warpv1(netns)`（10.200.77.1/2），主机开 `ip_forward` + iptables MASQUERADE/FORWARD，
+     netns 主表默认走 veth、`wg set fwmark 51820`、策略路由 `not fwmark 51820 table 51820 → default dev warp`；
+   - 主流程用 `sudo -n ip netns exec warpns <python> ...` 跑在 netns 内走 WARP 出口，runner 自身连接留在主机网络；
+   - WARP 步骤本身有 `timeout -k 5 120` 兜底，失败/超时都 `exit 0`，主流程自动直连（回退不中断）。
+3. **Ubuntu 26.04（runner 镜像）踩的 3 个新坑**（都已在代码里绕过）：
+   - **sudo-rs 不支持 `--preserve-env`**（提示 ignored 并丢光环境变量，PATH/HOME/密钥全没）：
+     主流程先把当前步骤环境 base64 写到 `/tmp/warp_env.b64`（644），netns 内 wrapper 还原全部环境变量，
+     再用绝对路径 python 运行 `src.main`（用完删文件）；实测 `TESTVAR`、`HOME=/home/runner` 保留；
+   - **wireguard-tools 自带 AppArmor 强制 profile**（`profile="wg"`，dmesg 有 DENIED），
+     只允许 `wg` 读 `/etc/wireguard/*.conf`，读 `/tmp` 或 `/dev/stdin` 都是 `fopen: Permission denied`：
+     配置由 root 写到 `/etc/wireguard/warp.conf`（600），setconf 完立刻删除；
+   - **`wg setconf` 会对 Endpoint 做 DNS 解析**：WARP 配置里 Endpoint 是域名
+     `engage.cloudflareclient.com:2408`，netns 里还没路由/DNS 会卡到超时：
+     在主机侧先用 `socket.getaddrinfo` 解析成 IP 再写配置。
+4. **Worker 健康检查升级**（cron 改为 `12,30 * * * *`）：
    - 运行超过 8 分钟仍 `in_progress` → 判定卡死，先 `POST /actions/runs/{id}/cancel` 再重试；
    - 其它分支同前（success 不动 / 正常运行不动 / 无 run 或失败重试）。
-3. **幂等检查**（workflow 第一步，在 checkout 之后）：
+5. **幂等检查**（workflow 第一步，在 checkout 之后）：
    - 当天该时段 release 已存在且有附件 → 直接跳过，避免多触发源重复推送；
    - 手工强制重跑传 `force=1`。
-4. **cron-job.org 备用触发**（jobId 9162581~9162584）：比 Cloudflare 晚 10 分钟直接 dispatch GitHub，
+6. **cron-job.org 备用触发**（jobId 9162581~9162584）：比 Cloudflare 晚 10 分钟直接 dispatch GitHub，
    兜底 Cloudflare cron 失效或 GitHub dispatch 失败。
 
 ### 排查时验证过的事实
 - GitHub runner 对「stdout/stderr 已重定向 + setsid 的后台孤儿进程」**不会**卡住 step
-  （用临时 `diag.yml` 实测：步骤 0 秒完成并继续执行下一步），所以后台化 WARP 是安全的。
+  （用临时 `diag.yml` 实测：步骤 0 秒完成并继续执行下一步），但只要 WARP 起在主机网络栈，后续步骤必卡
+  （diag3 / diag7 复现）→ 所以必须用 netns 隔离，后台化不够。
+- diag9：sudo-rs `--preserve-env` 无效，环境文件 + wrapper 还原有效。
+- diag12：`wg` 的 AppArmor profile 拒绝读 `/tmp`，`/etc/wireguard/*.conf` 放行。
+- diag13：netns 方案 setup 4.2s 完成，`WARP_ENABLED=1`，netns 出口 `warp=on`（走 IPv6 出口），
+  主机默认路由不变、主机 trace `warp=off`。
+- diag14：完整主流程（netns + env wrapper + `--no-notify`）端到端验证。
