@@ -1,0 +1,22 @@
+name: diag5
+on:
+  workflow_dispatch:
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: fg-warp
+        shell: bash
+        timeout-minutes: 3
+        env:
+          WARP_CONF_B64: ${{ secrets.WARP_CONF_B64 }}
+        run: |
+          set +e
+          timeout -k 5 90 python3 -m src.warp_setup > /tmp/warp_step.log 2>&1
+          echo "exit=$?"
+          cat /tmp/warp_step.log
+          exit 0
+      - name: after
+        run: echo after-ok
