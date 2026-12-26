@@ -51,6 +51,12 @@ on:
         default: '0'
         type: choice
         options: ['0', '1']
+      force:
+        description: '强制重跑（忽略「当天同时段已推送」的幂等检查）'
+        required: false
+        default: '0'
+        type: choice
+        options: ['0', '1']
 
 permissions:
   contents: write      # 需要写 release 上传视频
@@ -73,6 +79,59 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: 幂等检查（当天同时段已成功推送过则跳过，避免重复推送）
+        # 备用触发源（cron-job.org 兜底 / Worker 健康检查重试）可能在同一时段再触发一次，
+        # 靠 concurrency 排队后执行到这里：若当天该时段的 release（{date}-{slot}）已存在且有视频附件，
+        # 说明上一次已经出片并推送成功 → 直接跳过。手工强制重跑请传 force=1。
+        id: guard
+        if: inputs.probe_only != '1' && inputs.visual_test != '1' && inputs.force != '1'
+        shell: bash
+        timeout-minutes: 2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_SLOT: ${{ github.event.inputs.slot }}
+        run: |
+          set +e
+          python - <<'PY'
+          import json, os, subprocess, urllib.request, urllib.error
+
+          out = os.environ["GITHUB_OUTPUT"]
+          slot = (os.environ.get("INPUT_SLOT") or "").strip()
+          if not slot:
+              print("未指定 slot，跳过幂等检查")
+              open(out, "a").write("skip=0" + chr(10))
+              raise SystemExit(0)
+
+          env = {**os.environ, "TZ": "Asia/Shanghai"}
+          date = subprocess.run(["date", "+%F"], env=env, capture_output=True, text=True).stdout.strip()
+          hour = int(subprocess.run(["date", "+%H"], env=env, capture_output=True, text=True).stdout.strip() or 0)
+          # 晚报跨零点（北京 0~5 点）算前一天，与 src/main.py 一致
+          if slot == "evening" and hour < 6:
+              date = subprocess.run(["date", "-d", "yesterday", "+%F"], env=env, capture_output=True, text=True).stdout.strip()
+          tag = f"{date}-{slot}"
+          repo = os.environ["GITHUB_REPOSITORY"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+              },
+          )
+          skip = "0"
+          try:
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  rel = json.loads(r.read())
+              n = len(rel.get("assets") or [])
+              print(f"幂等检查：release {tag} 已存在，assets={n}")
+              skip = "1" if n > 0 else "0"
+          except urllib.error.HTTPError as e:
+              print(f"幂等检查：release {tag} 不存在（http={e.code}）")
+          except Exception as e:
+              print(f"幂等检查异常（按不跳过处理）：{e}")
+          open(out, "a").write(f"skip={skip}" + chr(10))
+          PY
+          exit 0
 
       - uses: actions/setup-python@v5
         with:
@@ -98,98 +157,40 @@ jobs:
       - name: 安装 Python 依赖
         run: pip install -r requirements.txt
 
-      - name: 启用 Cloudflare WARP 换出口 IP（可选，规避机房 IP 风控）
+      - name: 启用 Cloudflare WARP（后台启动，立即返回，永不阻塞）
+        # 历史：12-20/12-23/12-24/12-25 四次因 WARP 步骤卡死 45 分钟被 cancelled，主流程没跑 → 推送丢失。
+        # 旧写法（timeout / setsid+看门狗）仍会偶发卡死，连 step timeout-minutes 都救不回来。
+        # 现在：本步骤只负责「后台拉起 src.warp_setup 并立刻退出」（<1 秒），
+        #       真正的等待放在下一个独立步骤（最多 60 秒读 /tmp/warp_ready）。
+        #       → WARP 成功/失败/卡死都不影响主流程继续执行（失败就直连，再不行回退 API）。
         if: runner.os == 'Linux' && (github.event.inputs.use_warp == '1' || vars.USE_WARP == '1')
         id: warp
         shell: bash
-        timeout-minutes: 6
+        timeout-minutes: 2
         env:
           WARP_CONF_B64: ${{ secrets.WARP_CONF_B64 }}
           REFRESH_WARP_KEY: ${{ github.event.inputs.refresh_warp_key || '0' }}
           DEBIAN_FRONTEND: noninteractive
         run: |
-          # ===== WARP 步骤防卡死（2026-12-23 第 4 次修复：独立会话 + 看门狗）=====
-          # 历史：12-20 晚报、12-23 早报两次卡死 45 分钟被 cancelled（主流程没跑 → 用户收不到推送）。
-          # 前几次只做了「输出重定向 + timeout」，仍会挂：sudo 在 Ubuntu 默认 use_pty 下会给子命令
-          # 另开 session，timeout 的进程组信号打不到真正的孙进程；只要 step 还有子进程存活，
-          # runner 就会一直等它结束，timeout-minutes 也救不回来。
-          # 现在做法：
-          #   1) 所有实际逻辑放进 setsid 独立会话的子 shell，stdin/stdout/stderr 全重定向到日志文件
-          #      → 孙进程无论怎么残留，都拿不到 runner 的 stdout 管道；
-          #   2) 父 shell 只做看门狗轮询（最多 150 秒），超时按会话整组 SIGKILL；
-          #   3) 父 shell 永远 exit 0，保证后续步骤一定执行（WARP 只是可选优化，失败就直连）。
+          rm -f /tmp/warp_ready /tmp/warp_step.log
+          nohup setsid python -m src.warp_setup > /tmp/warp_step.log 2>&1 < /dev/null &
+          echo "warp_setup 已在后台启动 pid=$!，本步骤立即结束"
+          exit 0
+
+      - name: 等待 WARP 就绪（最多 60 秒，失败不阻塞）
+        if: runner.os == 'Linux' && (github.event.inputs.use_warp == '1' || vars.USE_WARP == '1')
+        shell: bash
+        timeout-minutes: 2
+        run: |
           set +e
-          WARP_LOG=/tmp/warp_step.log
-          INNER_PID_FILE=/tmp/warp_inner.pid
-          : > "$WARP_LOG"
-          rm -f "$INNER_PID_FILE"
-          setsid bash -c '
-            echo $$ > /tmp/warp_inner.pid
-            set +e
-            if command -v wg-quick >/dev/null 2>&1; then
-              echo "[warp] wg-quick 已预装，跳过 apt-get"
-            else
-              echo "[warp] 安装 wireguard-tools（非交互 + 网络超时 + 90s 硬超时）"
-              if timeout -k 5 90 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-                -o Dpkg::Options::=--force-confdef \
-                -o Dpkg::Options::=--force-confold \
-                -o DPkg::Lock::Timeout=30 \
-                -o Acquire::http::Timeout=20 \
-                -o Acquire::Retries=1 \
-                wireguard-tools > /tmp/apt_warp.log 2>&1; then
-                echo "[warp] wireguard-tools 安装成功"
-              else
-                echo "[warp] apt-get 超时/失败，继续尝试（可能降级为不用代理）"
-                tail -n 10 /tmp/apt_warp.log 2>/dev/null
-              fi
-            fi
-            # 优先复用已保存的固定密钥（Secret WARP_CONF_B64）；refresh_warp_key=1 时强制重新注册
-            if [ "$REFRESH_WARP_KEY" = "1" ]; then
-              echo "[warp] refresh_warp_key=1，强制云端重新注册新 WARP 账号（忽略已有 Secret）"
-              rm -f warp.conf
-              timeout -k 5 90 python -m src.warp > /tmp/warp_reg.log 2>&1
-              cat /tmp/warp_reg.log 2>/dev/null
-            elif [ -n "$WARP_CONF_B64" ] && echo "$WARP_CONF_B64" | base64 -d > warp.conf 2>/dev/null && [ -s warp.conf ]; then
-              echo "[warp] 使用已保存的 WARP 固定密钥（Secret WARP_CONF_B64）"
-            else
-              echo "[warp] 未找到固定密钥，现场注册一次（日志会打印 WARP_CONF_B64 供保存）"
-              rm -f warp.conf
-              timeout -k 5 90 python -m src.warp > /tmp/warp_reg.log 2>&1
-              cat /tmp/warp_reg.log 2>/dev/null
-            fi
-            if [ ! -s warp.conf ]; then
-              echo "[warp] 注册失败，本轮不启用代理，继续用默认出口"
-              echo "WARP_RESULT=0"
-              exit 0
-            fi
-            sudo mkdir -p /etc/wireguard
-            sudo cp warp.conf /etc/wireguard/warp.conf
-            sudo chmod 600 /etc/wireguard/warp.conf
-            if timeout -k 5 45 sudo wg-quick up warp > /tmp/wg_up.log 2>&1; then
-              echo "[warp] 隧道已启动，warp_enabled=1"
-              echo "WARP_RESULT=1"
-            else
-              echo "[warp] wg-quick 启动超时/失败，本轮不启用代理，继续用默认出口"
-              tail -n 15 /tmp/wg_up.log 2>/dev/null
-              echo "WARP_RESULT=0"
-            fi
-          ' > "$WARP_LOG" 2>&1 < /dev/null &
-          WPID=$!
-          # 看门狗：最多等 150 秒（正常流程 30~60 秒内结束）
-          for _ in $(seq 1 75); do
-            kill -0 "$WPID" 2>/dev/null || break
-            sleep 2
+          for _ in $(seq 1 60); do
+            [ -f /tmp/warp_ready ] && break
+            sleep 1
           done
-          INNER_PID=$(cat "$INNER_PID_FILE" 2>/dev/null | tr -d " \r\n")
-          if [ -n "$INNER_PID" ] && kill -0 "$INNER_PID" 2>/dev/null; then
-            echo "[warp] 子流程超过 150s 未结束 → 整组强杀，不阻塞主流程"
-            kill -9 -"$INNER_PID" 2>/dev/null
-            pkill -9 -f "wg-quick up" 2>/dev/null
-            pkill -9 -f "apt-get install" 2>/dev/null
-            pkill -9 -f "src.warp" 2>/dev/null
-          fi
-          cat "$WARP_LOG" 2>/dev/null
-          if grep -q "^WARP_RESULT=1$" "$WARP_LOG" 2>/dev/null; then
+          STATE=$(cat /tmp/warp_ready 2>/dev/null || echo "unknown")
+          echo "warp_ready=$STATE"
+          cat /tmp/warp_step.log 2>/dev/null || echo "(warp_step.log 为空)"
+          if [ "$STATE" = "1" ]; then
             echo "warp_enabled=1" >> "$GITHUB_OUTPUT"
           else
             echo "warp_enabled=0" >> "$GITHUB_OUTPUT"
@@ -235,7 +236,7 @@ jobs:
         run: python -m src.visual_test
 
       - name: 运行主流程
-        if: inputs.probe_only != '1' && inputs.visual_test != '1'
+        if: inputs.probe_only != '1' && inputs.visual_test != '1' && steps.guard.outputs.skip != '1'
         shell: bash
         timeout-minutes: 22
         env:

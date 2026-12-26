@@ -28,11 +28,19 @@ Cloudflare Cron Trigger（2 条）
   │    ├─ 周一~周五 15:00 UTC → slot=evening  （北京 23:00 晚间复盘）
   │    └─ 周日      13:00 UTC → slot=evening  （北京 21:00 周末晚报）
   │    └─ POST https://api.github.com/repos/xsn1992/test2/actions/workflows/daily.yml/dispatches
-  └─ 12 * * * *  健康检查：触发后 12 分钟（每小时 :12）检查对应时间窗内的 run
-       ├─ 已 success        → 不动
-       ├─ 仍 in_progress    → 不动（避免重复推送）
-       └─ 无 run / 失败 / 被取消 → 自动重新 dispatch 一次（兜底漏推）
+  └─ 12,30 * * * *  健康检查：触发后 12 / 30 分钟检查对应时间窗内的 run
+       ├─ 已 success                     → 不动
+       ├─ 仍 in_progress 且运行 < 8 分钟  → 不动（正常跑 4~5 分钟）
+       ├─ 仍 in_progress 且运行 > 8 分钟  → 判定卡死：先 cancel 再重新 dispatch
+       └─ 无 run / 失败 / 被取消          → 自动重新 dispatch 一次（兜底漏推）
 ```
+
+**备用触发源（cron-job.org）**：同一套排期在 cron-job.org 上配了 4 个「备用」任务，
+比 Cloudflare 晚 10 分钟（09:10 / 12:10 / 23:10 周一~周五，周日 21:10），直接 POST
+GitHub dispatch API。它和 Cloudflare 同时触发也不会重复推送：
+1) workflow 的 `concurrency` 按 slot 排队，不会并行；
+2) 排在前面的 run 成功后，后面排到的 run 在第一步「幂等检查」发现当天该时段的
+   release（`{date}-{slot}`，带视频附件）已存在，直接跳过（约 15 秒结束）。
 
 - 账号：`271a930810c8b2704e1c6e14e50216fd`，Worker 名：`market-briefing-cron`
 - 子域：`market-briefing-cron.zzzaa301.workers.dev`（国内网络不可直连，不影响 cron）
@@ -64,7 +72,7 @@ CLOUDFLARE_API_TOKEN=<token> CLOUDFLARE_ACCOUNT_ID=271a930810c8b2704e1c6e14e5021
 ```
 Deployed market-briefing-cron triggers
   schedule: 0 1,4,13,15 * * *
-  schedule: 12 * * * *
+  schedule: 12,30 * * * *
 ```
 
 > **踩过的坑**：用裸 API `PUT /accounts/{acc}/workers/scripts/{name}/schedules` 设 cron 时，
@@ -140,3 +148,37 @@ python gh_dispatch.py slot=noon use_warp=1 probe_only=0 visual_test=0 force_logi
   - 仍有 `in_progress` → 不动（避免重复推送）；
   - 无 run / 全部失败或被取消 → **自动重新 dispatch 一次**（每个时段最多重试 1 次）。
 - 仅处理 4 个档期小时（01/04/13/15 UTC），其余小时直接跳过，不调 GitHub API。
+
+
+---
+
+## 漏推防护 v2（2026-12-26：12-24 早报 / 12-25 晚评再次漏推后重构）
+
+### 事故经过
+- 12-24 01:00 UTC（早报）、12-25 15:00 UTC（晚评）两次 run 又是**卡在「启用 Cloudflare WARP」步骤**
+  45 分钟被 cancelled，主流程没跑 → 没有推送。
+- 上一版修复（setsid + 150 秒看门狗）**没有解决问题**：step 仍是 in_progress 到 job 超时，
+  连 step 的 `timeout-minutes: 6` 都没生效；被取消的 run 日志也拿不到，无法进一步定位。
+- Worker 健康检查当时只查 :12 一次，而且把「仍 in_progress」一律当作正常跳过——
+  卡死的 run 恰好就是 in_progress，所以健康检查也没兜住。
+- Cloudflare Worker 本身没问题：两次触发都准时（15:00:09 触发成功），cron 调用记录正常。
+
+### 修复
+1. **WARP 彻底改成后台启动、永不阻塞**（`.github/workflows/daily.yml` + 新增 `src/warp_setup.py`）：
+   - 「启用 Cloudflare WARP」步骤只做 `nohup setsid python -m src.warp_setup &` 然后立刻 `exit 0`（<1 秒）；
+   - 新增独立步骤「等待 WARP 就绪」最多等 60 秒读 `/tmp/warp_ready`，超时/失败都 `exit 0` 继续；
+   - `src/warp_setup.py` 里每个外部命令都是 `subprocess + start_new_session + 超时 killpg`，
+     并关闭 `sudo use_pty`、用空壳 resolvconf 垫片跳过 DNS 配置；无论成功失败都会写 `/tmp/warp_ready`；
+   - 结论：WARP 成功、失败、还是卡死，都不会影响主流程执行（失败就直连，再不行回退 LLM API）。
+2. **Worker 健康检查升级**（cron 改为 `12,30 * * * *`）：
+   - 运行超过 8 分钟仍 `in_progress` → 判定卡死，先 `POST /actions/runs/{id}/cancel` 再重试；
+   - 其它分支同前（success 不动 / 正常运行不动 / 无 run 或失败重试）。
+3. **幂等检查**（workflow 第一步，在 checkout 之后）：
+   - 当天该时段 release 已存在且有附件 → 直接跳过，避免多触发源重复推送；
+   - 手工强制重跑传 `force=1`。
+4. **cron-job.org 备用触发**（jobId 9162581~9162584）：比 Cloudflare 晚 10 分钟直接 dispatch GitHub，
+   兜底 Cloudflare cron 失效或 GitHub dispatch 失败。
+
+### 排查时验证过的事实
+- GitHub runner 对「stdout/stderr 已重定向 + setsid 的后台孤儿进程」**不会**卡住 step
+  （用临时 `diag.yml` 实测：步骤 0 秒完成并继续执行下一步），所以后台化 WARP 是安全的。
