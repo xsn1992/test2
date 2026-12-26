@@ -1,0 +1,27 @@
+name: diag2
+on:
+  workflow_dispatch:
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: bg
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          rm -f /tmp/ready /tmp/bg.log
+          nohup setsid python3 -c "import time,pathlib;time.sleep(2);pathlib.Path('/tmp/ready').write_text('1');print('bg done')" > /tmp/bg.log 2>&1 < /dev/null &
+          echo "launched $!"
+          exit 0
+      - name: wait
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          set +e
+          for _ in $(seq 1 10); do [ -f /tmp/ready ] && break; sleep 1; done
+          echo "ready=$(cat /tmp/ready 2>/dev/null || echo unknown)"
+          cat /tmp/bg.log
+          exit 0
+      - name: after
+        run: echo after-ok
