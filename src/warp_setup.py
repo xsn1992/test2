@@ -16,7 +16,8 @@ cancel 都失效，直到 job 超时。实测复现：只要后台/前台把 WAR
 流程：
   1. 安装 wireguard-tools（超时保护）；
   2. 取 warp.conf（优先 Secret WARP_CONF_B64，否则现场注册 src.warp）；
-  3. 建 netns + wg 接口 + 地址 + 默认路由 + netns 内 DNS（1.1.1.1）；
+  3. 建 netns，wg 接口放进去（配置写 /etc/wireguard/warp.conf 走 AppArmor 白名单），
+     并建 veth 对 + 主机 NAT + fwmark 策略路由，让 wg 加密 UDP 有底层出口；
   4. 自检 netns 内 curl cloudflare trace 是否 warp=on；
   5. 写 /tmp/warp_ready（1/0）并打印 WARP_ENABLED=1/0。
 
@@ -37,6 +38,14 @@ from pathlib import Path
 READY_FILE = Path("/tmp/warp_ready")
 NETNS = "warpns"
 IFACE = "warp"
+WG_CONF = "/etc/wireguard/warp.conf"  # 必须放这里：wg 的 AppArmor profile 只允许读 /etc/wireguard/
+FWMARK = "51820"
+ROUTE_TABLE = "51820"
+VETH_HOST = "warpv0"
+VETH_NS = "warpv1"
+HOST_IP = "10.200.77.1"
+NS_IP = "10.200.77.2"
+VETH_PREFIX = "24"
 
 
 def log(msg: str) -> None:
@@ -152,9 +161,36 @@ def _parse_conf(text: str) -> tuple[str, list[str], list[str]]:
     return priv, addrs, peer
 
 
+def _default_wan_iface() -> str:
+    """主机默认出口网卡（给 netns 做 NAT 用）。"""
+    rc, out = run(["ip", "route", "show", "default"], timeout=8)
+    for line in out.splitlines():
+        parts = line.split()
+        if "dev" in parts:
+            i = parts.index("dev")
+            if i + 1 < len(parts):
+                return parts[i + 1]
+    return ""
+
+
 def _setup_netns(priv: str, addrs: list[str], peer: list[str]) -> bool:
-    """在独立 netns 内起 WARP，不动主机路由。"""
+    """在独立 netns 内起 WARP，不动主机默认路由。
+
+    netns 里的 WireGuard 需要一条「不走隧道」的底层出口发加密 UDP，否则会路由回自己：
+      主机 eth0 <--NAT--> warpv0(veth) <--> warpv1(netns) --(主表, 仅 fwmark 51820 的 wg UDP)--> 主机
+      主流程流量（未打 fwmark）--(策略路由 table 51820)--> warp 接口 --> 隧道
+    """
     wg_conf = f"[Interface]\nPrivateKey = {priv}\n\n[Peer]\n" + "\n".join(peer) + "\n"
+    # Ubuntu 26.04 的 wireguard-tools 自带 AppArmor 强制 profile（profile="wg"），
+    # 只允许 wg 读 /etc/wireguard/*.conf，读 /tmp 或 /dev/stdin 都会被 DENIED（表现为
+    # "fopen: Permission denied"）。所以配置必须由 root 写到 /etc/wireguard/warp.conf（600），
+    # setconf 完立即删除，不长期落盘。
+    run(["sudo", "-n", "mkdir", "-p", "/etc/wireguard"], timeout=8)
+    rc, out = run(["sudo", "-n", "tee", WG_CONF], timeout=10, input_text=wg_conf)
+    if rc != 0:
+        log(f"写 {WG_CONF} 失败 rc={rc} {out.strip()[:200]}")
+        return False
+    run(["sudo", "-n", "chmod", "600", WG_CONF], timeout=8)
 
     # netns 与 lo
     rc, out = run(["sudo", "-n", "ip", "netns", "add", NETNS], timeout=10)
@@ -162,29 +198,66 @@ def _setup_netns(priv: str, addrs: list[str], peer: list[str]) -> bool:
         log(f"创建 netns 失败 rc={rc} {out.strip()[:200]}")
     run(["sudo", "-n", "ip", "netns", "exec", NETNS, "ip", "link", "set", "lo", "up"], timeout=10)
 
-    # 清理旧接口
-    run(["sudo", "-n", "ip", "link", "del", IFACE], timeout=8)
-    run(["sudo", "-n", "ip", "-n", NETNS, "link", "del", IFACE], timeout=8)
+    # 清理旧接口（含上次残留 veth）
+    for cmd in (
+        ["sudo", "-n", "ip", "link", "del", IFACE],
+        ["sudo", "-n", "ip", "link", "del", VETH_HOST],
+        ["sudo", "-n", "ip", "-n", NETNS, "link", "del", IFACE],
+        ["sudo", "-n", "ip", "-n", NETNS, "link", "del", VETH_NS],
+    ):
+        run(cmd, timeout=8)
 
-    # wg setconf 经 /dev/stdin 传入配置：不落盘，也不依赖 root 读取 runner 用户文件
-    # （实测 sudo -n ip netns exec ... wg setconf warp /tmp/xxx.conf 会 fopen: Permission denied）
     steps = [
-        (["sudo", "-n", "ip", "link", "add", IFACE, "type", "wireguard"], 10, "建 wireguard 接口", None),
-        (["sudo", "-n", "ip", "link", "set", IFACE, "netns", NETNS], 10, "移入 netns", None),
-        (["sudo", "-n", "ip", "netns", "exec", NETNS, "wg", "setconf", IFACE, "/dev/stdin"], 10, "wg setconf", wg_conf),
+        (["sudo", "-n", "ip", "link", "add", IFACE, "type", "wireguard"], 10, "建 wireguard 接口"),
+        (["sudo", "-n", "ip", "link", "set", IFACE, "netns", NETNS], 10, "移入 netns"),
+        (["sudo", "-n", "ip", "netns", "exec", NETNS, "wg", "setconf", IFACE, WG_CONF], 10, "wg setconf"),
+        (["sudo", "-n", "ip", "netns", "exec", NETNS, "wg", "set", IFACE, "fwmark", FWMARK], 10, "wg fwmark"),
     ]
     for addr in addrs:
-        steps.append((["sudo", "-n", "ip", "-n", NETNS, "addr", "add", addr, "dev", IFACE], 10, f"addr {addr}", None))
+        steps.append((["sudo", "-n", "ip", "-n", NETNS, "addr", "add", addr, "dev", IFACE], 10, f"addr {addr}"))
     steps += [
-        (["sudo", "-n", "ip", "-n", NETNS, "link", "set", "mtu", "1420", "up", "dev", IFACE], 10, "link up", None),
-        (["sudo", "-n", "ip", "-n", NETNS, "route", "add", "default", "dev", IFACE], 10, "默认路由", None),
+        (["sudo", "-n", "ip", "-n", NETNS, "link", "set", "mtu", "1420", "up", "dev", IFACE], 10, "link up"),
+        (["sudo", "-n", "ip", "link", "add", VETH_HOST, "type", "veth", "peer", "name", VETH_NS], 10, "建 veth"),
+        (["sudo", "-n", "ip", "link", "set", VETH_NS, "netns", NETNS], 10, "veth 移入 netns"),
+        (["sudo", "-n", "ip", "addr", "add", f"{HOST_IP}/{VETH_PREFIX}", "dev", VETH_HOST], 10, "host veth 地址"),
+        (["sudo", "-n", "ip", "link", "set", VETH_HOST, "up"], 10, "host veth up"),
+        (["sudo", "-n", "ip", "-n", NETNS, "addr", "add", f"{NS_IP}/{VETH_PREFIX}", "dev", VETH_NS], 10, "netns veth 地址"),
+        (["sudo", "-n", "ip", "-n", NETNS, "link", "set", VETH_NS, "up"], 10, "netns veth up"),
+        (["sudo", "-n", "ip", "-n", NETNS, "route", "add", "default", "via", HOST_IP, "dev", VETH_NS], 10, "netns 底层默认路由"),
+        (["sudo", "-n", "ip", "-n", NETNS, "route", "add", "default", "dev", IFACE, "table", ROUTE_TABLE], 10, "warp 路由表"),
+        (["sudo", "-n", "ip", "-n", NETNS, "rule", "add", "not", "fwmark", FWMARK, "table", ROUTE_TABLE], 10, "策略路由规则"),
     ]
-    for cmd, t, desc, stdin_text in steps:
-        rc, out = run(cmd, timeout=t, input_text=stdin_text)
+    ok = True
+    for cmd, t, desc in steps:
+        rc, out = run(cmd, timeout=t)
         if rc != 0:
             log(f"{desc} 失败 rc={rc} {out.strip()[:200]}")
-            if desc in ("建 wireguard 接口", "移入 netns", "wg setconf", "link up", "默认路由"):
-                return False
+            ok = False
+            break
+    # 私钥文件用完即删
+    run(["sudo", "-n", "rm", "-f", WG_CONF], timeout=8)
+    if not ok:
+        return False
+
+    # 主机侧 NAT：让 netns 的底层出口（wg 加密 UDP）能到公网；不动主机默认路由
+    wan = _default_wan_iface()
+    if not wan:
+        log("找不到主机默认出口网卡，NAT 跳过")
+    else:
+        log(f"主机 NAT 出口网卡：{wan}")
+        nat_cmds = [
+            (["sudo", "-n", "sysctl", "-w", "net.ipv4.ip_forward=1"], "开启 ip_forward"),
+            (["sudo", "-n", "iptables", "-t", "nat", "-A", "POSTROUTING",
+              "-s", f"{NS_IP}/32", "-o", wan, "-j", "MASQUERADE"], "NAT MASQUERADE"),
+            (["sudo", "-n", "iptables", "-I", "FORWARD", "1", "-i", VETH_HOST, "-o", wan,
+              "-j", "ACCEPT"], "FORWARD 出向"),
+            (["sudo", "-n", "iptables", "-I", "FORWARD", "1", "-i", wan, "-o", VETH_HOST,
+              "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"], "FORWARD 回向"),
+        ]
+        for cmd, desc in nat_cmds:
+            rc, out = run(cmd, timeout=10)
+            if rc != 0:
+                log(f"{desc} 失败 rc={rc} {out.strip()[:200]}")
 
     # netns 内 DNS（1.1.1.1 走隧道）
     rc, out = run(
