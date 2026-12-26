@@ -27,9 +27,11 @@ cancel 都失效，直到 job 超时。实测复现：只要后台/前台把 WAR
 from __future__ import annotations
 
 import base64
+import ipaddress
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -161,6 +163,40 @@ def _parse_conf(text: str) -> tuple[str, list[str], list[str]]:
     return priv, addrs, peer
 
 
+def _resolve_endpoint_lines(peer: list[str]) -> list[str]:
+    """把 [Peer] 里的 Endpoint 域名在主机侧预解析成 IP。
+
+    wg setconf 会对 Endpoint 做 getaddrinfo；而 netns 里此时还没路由/DNS，
+    解析会卡住直到超时（实测卡满 10s 被杀）。所以先在主机网络里解析好再写配置。
+    """
+    out: list[str] = []
+    for line in peer:
+        s = line.strip()
+        if s.lower().startswith("endpoint") and "=" in s:
+            val = s.split("=", 1)[1].strip()
+            host, _, port = val.rpartition(":")
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            try:
+                ipaddress.ip_address(host)
+                out.append(line)
+                continue
+            except ValueError:
+                pass
+            try:
+                infos = socket.getaddrinfo(host, port or "2408", type=socket.SOCK_DGRAM)
+                v4 = [i[4][0] for i in infos if i[0] == socket.AF_INET]
+                ips = v4 or [i[4][0] for i in infos]
+                if ips:
+                    log(f"Endpoint 域名 {host} 预解析为 {ips[0]}")
+                    out.append(f"Endpoint = {ips[0]}:{port or '2408'}")
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                log(f"Endpoint 域名解析失败：{exc}")
+        out.append(line)
+    return out
+
+
 def _default_wan_iface() -> str:
     """主机默认出口网卡（给 netns 做 NAT 用）。"""
     rc, out = run(["ip", "route", "show", "default"], timeout=8)
@@ -180,6 +216,7 @@ def _setup_netns(priv: str, addrs: list[str], peer: list[str]) -> bool:
       主机 eth0 <--NAT--> warpv0(veth) <--> warpv1(netns) --(主表, 仅 fwmark 51820 的 wg UDP)--> 主机
       主流程流量（未打 fwmark）--(策略路由 table 51820)--> warp 接口 --> 隧道
     """
+    peer = _resolve_endpoint_lines(peer)
     wg_conf = f"[Interface]\nPrivateKey = {priv}\n\n[Peer]\n" + "\n".join(peer) + "\n"
     # Ubuntu 26.04 的 wireguard-tools 自带 AppArmor 强制 profile（profile="wg"），
     # 只允许 wg 读 /etc/wireguard/*.conf，读 /tmp 或 /dev/stdin 都会被 DENIED（表现为
@@ -213,6 +250,7 @@ def _setup_netns(priv: str, addrs: list[str], peer: list[str]) -> bool:
         (["sudo", "-n", "ip", "netns", "exec", NETNS, "wg", "setconf", IFACE, WG_CONF], 10, "wg setconf"),
         (["sudo", "-n", "ip", "netns", "exec", NETNS, "wg", "set", IFACE, "fwmark", FWMARK], 10, "wg fwmark"),
     ]
+    # 地址添加失败不算致命（IPv6 可能被禁用），最终由出口自检判定
     for addr in addrs:
         steps.append((["sudo", "-n", "ip", "-n", NETNS, "addr", "add", addr, "dev", IFACE], 10, f"addr {addr}"))
     steps += [
@@ -226,11 +264,16 @@ def _setup_netns(priv: str, addrs: list[str], peer: list[str]) -> bool:
         (["sudo", "-n", "ip", "-n", NETNS, "route", "add", "default", "via", HOST_IP, "dev", VETH_NS], 10, "netns 底层默认路由"),
         (["sudo", "-n", "ip", "-n", NETNS, "route", "add", "default", "dev", IFACE, "table", ROUTE_TABLE], 10, "warp 路由表"),
         (["sudo", "-n", "ip", "-n", NETNS, "rule", "add", "not", "fwmark", FWMARK, "table", ROUTE_TABLE], 10, "策略路由规则"),
+        (["sudo", "-n", "ip", "-6", "-n", NETNS, "route", "add", "default", "dev", IFACE, "table", ROUTE_TABLE], 10, "warp IPv6 路由表"),
+        (["sudo", "-n", "ip", "-6", "-n", NETNS, "rule", "add", "not", "fwmark", FWMARK, "table", ROUTE_TABLE], 10, "IPv6 策略路由规则"),
     ]
     ok = True
     for cmd, t, desc in steps:
         rc, out = run(cmd, timeout=t)
         if rc != 0:
+            if desc.startswith(("addr", "warp IPv6", "IPv6 策略")):
+                log(f"{desc} 失败 rc={rc} {out.strip()[:150]}（忽略）")
+                continue
             log(f"{desc} 失败 rc={rc} {out.strip()[:200]}")
             ok = False
             break
