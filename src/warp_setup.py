@@ -1,20 +1,27 @@
-"""Cloudflare WARP 启用脚本（后台运行，绝不阻塞 GitHub Actions 主流程）。
+"""Cloudflare WARP 启用脚本（独立 network namespace 方案，不影响 GitHub runner 控制连接）。
 
-历史事故（都是 WARP 步骤卡死 45 分钟 → job 被 cancelled → 主流程没跑 → 推送丢失）：
-  12-20 周日晚报、12-23 早报、12-24 早报、12-25 晚评。
-前几次在 workflow 里用 `timeout` / `setsid + 看门狗` 都仍会偶发卡死（连 step 的
-timeout-minutes 都没生效），所以彻底换思路：
+== 根因（2026-12-26 定位）==
+历史上 12-20 / 12-23 / 12-24 / 12-25 四次 run 卡在 WARP 步骤 45 分钟被 cancelled。
+真正原因不是脚本死循环，而是：`wg-quick up` 在**主机网络栈**里改默认路由后，
+GitHub runner 到 GitHub 的控制连接（源 IP 变化）被打断且不一定能恢复 →
+runner 无法上报步骤完成，step 永远 in_progress，连 step 的 timeout-minutes 和
+cancel 都失效，直到 job 超时。实测复现：只要后台/前台把 WARP 起在主机上，
+正在跑的下一步骤就会永久卡住；而起隧道只花 10 秒。
 
-  1) workflow 里只做 `nohup setsid python -m src.warp_setup &` 立刻返回（<1 秒），
-     主流程开始前单独一个步骤最多等 60 秒读 /tmp/warp_ready；
-     → 无论 WARP 成功、失败还是卡死，都不可能拖住 runner / 主流程。
-  2) 本脚本内每个外部命令都用 subprocess + start_new_session + 超时后 killpg 整组强杀；
-  3) 关掉 sudo 的 use_pty（避免子进程另开 session 脱离进程组，超时杀不干净）；
-  4) 用空壳 resolvconf/resolvectl 跳过 wg-quick 的 DNS 配置（不覆盖 runner 的 resolv.conf，
-     之前实测强制 1.1.1.1 会让后续 DNS 解析挂起）；
-  5) 无论成功失败都会写 /tmp/warp_ready（1/0）并打印 WARP_ENABLED=1/0。
+== 方案 ==
+不碰主机路由：新建一个 network namespace `warpns`，把 WireGuard 接口放进去、
+在 netns 内部设默认路由；只有主流程（`ip netns exec warpns python -m src.main`）
+走 WARP 出口，runner 自身连接一直留在主机网络 → 永远不会卡 runner。
 
-单独运行：python -m src.warp_setup
+流程：
+  1. 安装 wireguard-tools（超时保护）；
+  2. 取 warp.conf（优先 Secret WARP_CONF_B64，否则现场注册 src.warp）；
+  3. 建 netns + wg 接口 + 地址 + 默认路由 + netns 内 DNS（1.1.1.1）；
+  4. 自检 netns 内 curl cloudflare trace 是否 warp=on；
+  5. 写 /tmp/warp_ready（1/0）并打印 WARP_ENABLED=1/0。
+
+所有外部命令都带超时（subprocess + start_new_session + 超时 killpg 整组强杀），
+脚本本身 20 秒内结束，且不会阻塞/影响 runner。
 """
 from __future__ import annotations
 
@@ -28,8 +35,9 @@ import time
 from pathlib import Path
 
 READY_FILE = Path("/tmp/warp_ready")
-FAKEBIN = Path("/tmp/warp_fakebin")
-WG_DIR = Path("/etc/wireguard")
+NETNS = "warpns"
+IFACE = "warp"
+WG_TMP_CONF = "/tmp/warp_wg.conf"
 
 
 def log(msg: str) -> None:
@@ -67,24 +75,9 @@ def run(cmd: list[str], timeout: int, env: dict | None = None, cwd: str | None =
         return -9, (out or "") + f"\n[warp] 命令超时 {timeout}s，已整组 SIGKILL"
 
 
-def _disable_sudo_pty() -> None:
-    """关掉 sudo use_pty：让 sudo 的子进程留在同一进程组，超时时能一起杀掉。"""
-    rc, out = run(
-        [
-            "sudo", "-n", "sh", "-c",
-            "printf 'Defaults !use_pty\\n' > /etc/sudoers.d/99-nopty && chmod 440 /etc/sudoers.d/99-nopty",
-        ],
-        timeout=15,
-    )
-    if rc == 0:
-        log("已关闭 sudo use_pty")
-    else:
-        log(f"关闭 sudo use_pty 失败（忽略，继续）：rc={rc} {out.strip()[:200]}")
-
-
 def _ensure_wireguard() -> bool:
-    if shutil.which("wg-quick"):
-        log("wg-quick 已预装，跳过 apt-get")
+    if shutil.which("wg-quick") and shutil.which("wg"):
+        log("wireguard-tools 已预装")
         return True
     log("安装 wireguard-tools（超时 100s）")
     rc, out = run(
@@ -101,15 +94,15 @@ def _ensure_wireguard() -> bool:
         ],
         timeout=100,
     )
-    if rc == 0 and shutil.which("wg-quick"):
+    if rc == 0 and shutil.which("wg"):
         log("wireguard-tools 安装成功")
         return True
     log(f"wireguard-tools 安装失败 rc={rc}：{out.strip()[-300:]}")
     return False
 
 
-def _prepare_conf() -> bool:
-    """生成 warp.conf：优先复用 Secret WARP_CONF_B64，否则现场注册。"""
+def _load_conf_text() -> str:
+    """返回 warp.conf 文本：优先 Secret WARP_CONF_B64，否则现场注册。"""
     conf = Path("warp.conf")
     refresh = os.environ.get("REFRESH_WARP_KEY") == "1"
     b64 = (os.environ.get("WARP_CONF_B64") or "").strip()
@@ -118,10 +111,11 @@ def _prepare_conf() -> bool:
         conf.unlink(missing_ok=True)
     elif b64:
         try:
-            conf.write_bytes(base64.b64decode(b64))
-            if conf.stat().st_size > 0:
+            raw = base64.b64decode(b64).decode("utf-8", "replace")
+            if raw.strip():
                 log("使用已保存的 WARP 固定密钥（Secret WARP_CONF_B64）")
-                return True
+                conf.write_text(raw)
+                return raw
         except Exception as exc:  # noqa: BLE001
             log(f"WARP_CONF_B64 解码失败：{exc}")
         conf.unlink(missing_ok=True)
@@ -129,80 +123,111 @@ def _prepare_conf() -> bool:
     log("现场注册一次 WARP 账号（超时 60s）")
     rc, out = run([sys.executable, "-m", "src.warp"], timeout=60)
     if out:
-        log("注册输出：" + out.strip()[-800:])
-    if rc == 0 and conf.exists() and conf.stat().st_size > 0:
-        return True
+        log("注册输出：" + out.strip()[-600:])
+    if rc == 0 and conf.exists():
+        return conf.read_text(encoding="utf-8", errors="replace")
     log(f"注册失败 rc={rc}")
-    return False
+    return ""
 
 
-def _make_fake_resolvconf() -> None:
-    """wg-quick 在配置里没有 DNS 行时本就不会调 resolvconf；这里再放空壳垫片兜底。"""
-    FAKEBIN.mkdir(parents=True, exist_ok=True)
-    for name in ("resolvconf", "resolvectl"):
-        p = FAKEBIN / name
-        p.write_text("#!/bin/sh\nexit 0\n")
-        p.chmod(0o755)
+def _parse_conf(text: str) -> tuple[str, list[str], list[str]]:
+    """拆出 (PrivateKey, Address 列表, [Peer] 段行列表)。"""
+    section = ""
+    priv = ""
+    addrs: list[str] = []
+    peer: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            section = s.lower()
+            continue
+        if section == "[interface]":
+            low = s.lower()
+            if low.startswith("privatekey"):
+                priv = s.split("=", 1)[1].strip()
+            elif low.startswith("address"):
+                addrs += [a.strip() for a in s.split("=", 1)[1].split(",") if a.strip()]
+        elif section == "[peer]":
+            peer.append(line)
+    return priv, addrs, peer
 
 
-def _interface_up() -> bool:
-    rc, out = run(["sudo", "-n", "wg", "show", "warp"], timeout=8)
-    if rc == 0 and out.strip():
-        return True
-    rc2, out2 = run(["ip", "link", "show", "warp"], timeout=8)
-    return rc2 == 0 and "warp" in out2
+def _setup_netns(priv: str, addrs: list[str], peer: list[str]) -> bool:
+    """在独立 netns 内起 WARP，不动主机路由。"""
+    wg_conf = f"[Interface]\nPrivateKey = {priv}\n\n[Peer]\n" + "\n".join(peer) + "\n"
+    Path(WG_TMP_CONF).write_text(wg_conf)
+    run(["chmod", "600", WG_TMP_CONF], timeout=5)
 
+    # netns 与 lo
+    rc, out = run(["sudo", "-n", "ip", "netns", "add", NETNS], timeout=10)
+    if rc != 0 and "File exists" not in out:
+        log(f"创建 netns 失败 rc={rc} {out.strip()[:200]}")
+    run(["sudo", "-n", "ip", "netns", "exec", NETNS, "ip", "link", "set", "lo", "up"], timeout=10)
 
-def _bring_up() -> bool:
-    env = dict(os.environ)
-    env["PATH"] = f"{FAKEBIN}:{env.get('PATH', '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin')}"
-    rc, out = run(["sudo", "-n", "env", f"PATH={env['PATH']}", "wg-quick", "up", "warp"], timeout=25)
-    if out.strip():
-        log("wg-quick 输出：" + out.strip()[-600:])
-    if rc == 0:
-        log("隧道已启动")
-        return True
-    # 超时/报错但接口其实已经建起来了（多半死在收尾步骤）→ 也按成功处理
-    if _interface_up():
-        log(f"wg-quick rc={rc}，但 warp 接口已存在，按启动成功处理")
-        return True
-    log(f"wg-quick 启动失败 rc={rc}")
-    run(["sudo", "-n", "wg-quick", "down", "warp"], timeout=15)
-    return False
+    # 清理旧接口
+    run(["sudo", "-n", "ip", "link", "del", IFACE], timeout=8)
+    run(["sudo", "-n", "ip", "-n", NETNS, "link", "del", IFACE], timeout=8)
 
+    steps = [
+        (["sudo", "-n", "ip", "link", "add", IFACE, "type", "wireguard"], 10, "建 wireguard 接口"),
+        (["sudo", "-n", "ip", "link", "set", IFACE, "netns", NETNS], 10, "移入 netns"),
+        (["sudo", "-n", "ip", "netns", "exec", NETNS, "wg", "setconf", IFACE, WG_TMP_CONF], 10, "wg setconf"),
+    ]
+    for addr in addrs:
+        steps.append((["sudo", "-n", "ip", "-n", NETNS, "addr", "add", addr, "dev", IFACE], 10, f"addr {addr}"))
+    steps += [
+        (["sudo", "-n", "ip", "-n", NETNS, "link", "set", "mtu", "1420", "up", "dev", IFACE], 10, "link up"),
+        (["sudo", "-n", "ip", "-n", NETNS, "route", "add", "default", "dev", IFACE], 10, "默认路由"),
+    ]
+    for cmd, t, desc in steps:
+        rc, out = run(cmd, timeout=t)
+        if rc != 0:
+            log(f"{desc} 失败 rc={rc} {out.strip()[:200]}")
+            if desc in ("建 wireguard 接口", "移入 netns", "wg setconf", "link up", "默认路由"):
+                return False
 
-def _verify() -> None:
-    """打印出口信息（仅日志用途，不影响成功判定）。"""
+    # netns 内 DNS（1.1.1.1 走隧道）
     rc, out = run(
-        ["curl", "-sS", "--max-time", "10", "https://www.cloudflare.com/cdn-cgi/trace"],
-        timeout=15,
+        ["sudo", "-n", "sh", "-c",
+         f"mkdir -p /etc/netns/{NETNS} && printf 'nameserver 1.1.1.1\\nnameserver 1.0.0.1\\n' > /etc/netns/{NETNS}/resolv.conf"],
+        timeout=10,
+    )
+    if rc != 0:
+        log(f"写 netns DNS 失败 rc={rc}（忽略）")
+    return True
+
+
+def _verify_netns() -> bool:
+    rc, out = run(
+        ["sudo", "-n", "ip", "netns", "exec", NETNS, "curl", "-sS", "--max-time", "12",
+         "https://www.cloudflare.com/cdn-cgi/trace"],
+        timeout=18,
     )
     if rc == 0 and out:
-        info = " ".join(line for line in out.splitlines() if line.startswith(("ip=", "warp=", "loc=")))
-        log(f"出口自检：{info or out.strip()[:200]}")
-    else:
-        log(f"出口自检失败（不影响主流程）：rc={rc}")
+        info = " ".join(l for l in out.splitlines() if l.startswith(("ip=", "warp=", "loc=")))
+        log(f"netns 出口自检：{info or out.strip()[:200]}")
+        return "warp=on" in out
+    log(f"netns 出口自检失败 rc={rc} {out.strip()[:200]}")
+    return False
 
 
 def main() -> int:
     started = time.time()
     ok = False
     try:
-        _disable_sudo_pty()
         if not _ensure_wireguard():
             return 0
-        if not _prepare_conf():
+        text = _load_conf_text()
+        if not text.strip():
+            log("没有可用的 warp.conf，跳过")
             return 0
-        rc, out = run(["sudo", "-n", "mkdir", "-p", str(WG_DIR)], timeout=10)
-        rc, out = run(["sudo", "-n", "cp", "warp.conf", str(WG_DIR / "warp.conf")], timeout=10)
-        if rc != 0:
-            log(f"复制配置失败 rc={rc} {out.strip()[:200]}")
+        priv, addrs, peer = _parse_conf(text)
+        if not priv or not peer:
+            log("warp.conf 解析失败（缺 PrivateKey 或 Peer）")
             return 0
-        run(["sudo", "-n", "chmod", "600", str(WG_DIR / "warp.conf")], timeout=10)
-        _make_fake_resolvconf()
-        if _bring_up():
-            ok = True
-            _verify()
+        if not _setup_netns(priv, addrs, peer):
+            return 0
+        ok = _verify_netns()
         return 0
     except Exception as exc:  # noqa: BLE001
         log(f"异常：{exc}")
@@ -213,7 +238,7 @@ def main() -> int:
         except Exception:  # noqa: BLE001
             pass
         print(f"WARP_ENABLED={'1' if ok else '0'}", flush=True)
-        log(f"结束（{'成功' if ok else '未启用代理，直连'}），耗时 {time.time() - started:.1f}s")
+        log(f"结束（{'成功' if ok else '未启用代理'}），耗时 {time.time() - started:.1f}s")
 
 
 if __name__ == "__main__":

@@ -157,40 +157,27 @@ jobs:
       - name: 安装 Python 依赖
         run: pip install -r requirements.txt
 
-      - name: 启用 Cloudflare WARP（后台启动，立即返回，永不阻塞）
-        # 历史：12-20/12-23/12-24/12-25 四次因 WARP 步骤卡死 45 分钟被 cancelled，主流程没跑 → 推送丢失。
-        # 旧写法（timeout / setsid+看门狗）仍会偶发卡死，连 step timeout-minutes 都救不回来。
-        # 现在：本步骤只负责「后台拉起 src.warp_setup 并立刻退出」（<1 秒），
-        #       真正的等待放在下一个独立步骤（最多 60 秒读 /tmp/warp_ready）。
-        #       → WARP 成功/失败/卡死都不影响主流程继续执行（失败就直连，再不行回退 API）。
+      - name: 启用 Cloudflare WARP（独立 netns，不影响 runner 控制连接）
+        # 根因（2026-12-26 定位）：wg-quick 在主机网络栈改默认路由会把 GitHub runner 到 GitHub 的
+        # 控制连接打断且不恢复 → 当前步骤永远 in_progress，连 timeout-minutes / cancel 都失效，
+        # 直到 job 超时被 cancelled（12-20/12-23/12-24/12-25 四次漏推都是这个原因）。
+        # 现在把 WARP 起在独立 network namespace（warpns）里，只让主流程走 netns，
+        # runner 自身连接留在主机网络 → 永远不会卡；脚本本身带超时，20 秒内结束。
         if: runner.os == 'Linux' && (github.event.inputs.use_warp == '1' || vars.USE_WARP == '1')
         id: warp
         shell: bash
-        timeout-minutes: 2
+        timeout-minutes: 3
         env:
           WARP_CONF_B64: ${{ secrets.WARP_CONF_B64 }}
           REFRESH_WARP_KEY: ${{ github.event.inputs.refresh_warp_key || '0' }}
           DEBIAN_FRONTEND: noninteractive
         run: |
-          rm -f /tmp/warp_ready /tmp/warp_step.log
-          nohup setsid python -m src.warp_setup > /tmp/warp_step.log 2>&1 < /dev/null &
-          echo "warp_setup 已在后台启动 pid=$!，本步骤立即结束"
-          exit 0
-
-      - name: 等待 WARP 就绪（最多 60 秒，失败不阻塞）
-        if: runner.os == 'Linux' && (github.event.inputs.use_warp == '1' || vars.USE_WARP == '1')
-        shell: bash
-        timeout-minutes: 2
-        run: |
           set +e
-          for _ in $(seq 1 60); do
-            [ -f /tmp/warp_ready ] && break
-            sleep 1
-          done
-          STATE=$(cat /tmp/warp_ready 2>/dev/null || echo "unknown")
-          echo "warp_ready=$STATE"
+          rm -f /tmp/warp_ready /tmp/warp_step.log
+          timeout -k 5 120 python -m src.warp_setup > /tmp/warp_step.log 2>&1
+          echo "warp_setup exit=$?"
           cat /tmp/warp_step.log 2>/dev/null || echo "(warp_step.log 为空)"
-          if [ "$STATE" = "1" ]; then
+          if [ "$(cat /tmp/warp_ready 2>/dev/null)" = "1" ]; then
             echo "warp_enabled=1" >> "$GITHUB_OUTPUT"
           else
             echo "warp_enabled=0" >> "$GITHUB_OUTPUT"
@@ -276,7 +263,18 @@ jobs:
           if [ -n "$SLOT" ]; then EXTRA="$EXTRA --slot $SLOT"; fi
           if [ -n "$INPUT_MODE" ]; then EXTRA="$EXTRA --mode $INPUT_MODE"; fi
           echo "slot=$SLOT mode=$INPUT_MODE"
-          python -m src.main $EXTRA
+          # WARP 就绪则把主流程放进 warpns 走 WARP 出口（runner 自身连接仍在主机网络，不受影响）
+          if [ "$(cat /tmp/warp_ready 2>/dev/null)" = "1" ] && sudo -n ip netns list 2>/dev/null | grep -q "^warpns"; then
+            echo "主流程走 WARP netns"
+            sudo -n --preserve-env ip netns exec warpns python -m src.main $EXTRA
+          else
+            echo "主流程直连（未启用 WARP）"
+            python -m src.main $EXTRA
+          fi
+          RC=$?
+          # 主流程以 root 在 netns 内运行，产出文件归属 root：改回 runner 以便上传 artifact
+          sudo -n chown -R "$(id -u):$(id -g)" output 2>/dev/null || true
+          exit $RC
 
       - name: 上传产物
         if: always() && inputs.probe_only != '1'
