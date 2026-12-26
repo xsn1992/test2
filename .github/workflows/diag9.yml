@@ -37,20 +37,20 @@ jobs:
           PYBIN="$(command -v python)"
           echo "PYBIN=$PYBIN"
           python - <<'PY'
-import base64, os
-raw = b"\0".join(f"{k}={v}".encode() for k, v in os.environ.items())
-open("/tmp/warp_env.b64", "w").write(base64.b64encode(raw).decode())
-PY
+          import base64, os
+          raw = b"\0".join(f"{k}={v}".encode() for k, v in os.environ.items())
+          open("/tmp/warp_env.b64", "w").write(base64.b64encode(raw).decode())
+          PY
           chmod 644 /tmp/warp_env.b64
           sudo -n ip netns exec warpns "$PYBIN" -c '
-import base64, os, sys
-raw = base64.b64decode(open("/tmp/warp_env.b64", "rb").read())
-for item in raw.split(b"\0"):
-    if b"=" in item:
-        k, v = item.split(b"=", 1)
-        os.environ[k.decode()] = v.decode()
-print("TESTVAR=", os.environ.get("TESTVAR"), "PATH_ok=", "hostedtoolcache" in os.environ.get("PATH", ""), "HOME=", os.environ.get("HOME"), "exe=", sys.executable)
-'
+          import base64, os, sys
+          raw = base64.b64decode(open("/tmp/warp_env.b64", "rb").read())
+          for item in raw.split(b"\0"):
+              if b"=" in item:
+                  k, v = item.split(b"=", 1)
+                  os.environ[k.decode()] = v.decode()
+          print("TESTVAR=", os.environ.get("TESTVAR"), "PATH_ok=", "hostedtoolcache" in os.environ.get("PATH", ""), "HOME=", os.environ.get("HOME"), "exe=", sys.executable)
+          '
           rm -f /tmp/warp_env.b64
           echo "--- done ---"
           exit 0
